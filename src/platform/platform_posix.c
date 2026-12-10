@@ -6,14 +6,21 @@
  * - Reading: O_NONBLOCK open + fstat so a FIFO swapped in after the scan
  *   can never block us; non-blocking is cleared again for regular files.
  */
+/* The build defines _POSIX_C_SOURCE=200809L (C11 without GNU extensions
+ * would otherwise hide fdopendir, fstatat, pread, symlink, ...). On Apple
+ * that also hides st_mtimespec and _SC_NPROCESSORS_ONLN, hence: */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE /* sysconf(_SC_NPROCESSORS_ONLN), st_mtimespec */
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* also when compiled outside CMake */
 #endif
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h> /* rename */
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>

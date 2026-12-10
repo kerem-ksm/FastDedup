@@ -195,17 +195,22 @@ static void test_toctou_changed_victim_is_skipped(void) {
     REQUIRE(r.res.n_groups == 1);
 
     /* After the scan: one victim grows, the other is replaced by a new file
-     * with identical content and size (new file id). */
+     * with identical content and size. The new file is created before the old
+     * one goes away, so the file system cannot hand back the same inode
+     * number (ext4 reuses freed inodes, and coarse timestamps could then
+     * make the replacement indistinguishable). */
     char *g = fdt_join(root, "v_grown");
     FILE *f = fd_fopen(g, "ab");
     REQUIRE(f != NULL);
     fputc('!', f);
     fclose(f);
     free(g);
+    REQUIRE(fdt_write_pattern(root, "v_recreated.new", 40000, 2, FDT_NO_FLIP));
     char *rc = fdt_join(root, "v_recreated");
-    REQUIRE(fd_remove_file(rc) == FD_OK);
+    char *rn = fdt_join(root, "v_recreated.new");
+    REQUIRE(fd_rename_replace(rn, rc) == FD_OK);
     free(rc);
-    REQUIRE(fdt_write_pattern(root, "v_recreated", 40000, 2, FDT_NO_FLIP));
+    free(rn);
 
     fd_action_stats st;
     fd_action_opts o = opts(FD_ACTION_DELETE, FD_KEEP_SHORTEST, true, false);

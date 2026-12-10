@@ -71,6 +71,7 @@ void fd_sha256_init(fd_sha256_ctx *ctx) {
 }
 
 void fd_sha256_update(fd_sha256_ctx *ctx, const void *data, size_t len) {
+    if (len == 0) return; /* data may be NULL: no pointer arithmetic on it */
     const uint8_t *p = (const uint8_t *)data;
     ctx->total_len += len;
     if (ctx->buf_len) {
