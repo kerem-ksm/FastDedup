@@ -68,9 +68,11 @@ endif()
 # ---------------------------------------------------------------------------
 set(FASTDEDUP_CORE_SOURCES
     src/arena.c
+    src/cli.c
     src/hashtable.c
     src/pathpool.c
     src/pipeline.c
+    src/report.c
     src/sha256.c
     src/utf.c
     src/walker.c
@@ -88,6 +90,13 @@ target_link_libraries(fastdedup_core PUBLIC fastdedup_options)
 if(WIN32)
     target_link_libraries(fastdedup_core PUBLIC shell32)  # CommandLineToArgvW
 endif()
+
+# ---------------------------------------------------------------------------
+# Executable
+# ---------------------------------------------------------------------------
+add_executable(fastdedup src/main.c)
+target_link_libraries(fastdedup PRIVATE fastdedup_core)
+install(TARGETS fastdedup RUNTIME DESTINATION bin)
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -108,4 +117,5 @@ if(FASTDEDUP_BUILD_TESTS)
     fastdedup_add_test(test_utf8)
     fastdedup_add_test(test_platform)
     fastdedup_add_test(test_pipeline)
+    fastdedup_add_test(test_cli)
 endif()
