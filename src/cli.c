@@ -14,7 +14,7 @@ void fd_cli_usage(FILE *out) {
     fputs(
         "Usage: fastdedup [OPTIONS] <path>...\n"
         "Find byte-identical duplicate files with minimal disk I/O.\n"
-        "Read-only: nothing on disk is modified.\n"
+        "Without --delete or --hardlink nothing on disk is modified.\n"
         "\n"
         "Options:\n"
         "  -j, --threads N        worker threads, 1-256 (default: min(CPU cores, 8))\n"
@@ -26,14 +26,22 @@ void fd_cli_usage(FILE *out) {
         "      --include-empty    report all 0-byte files as one group\n"
         "      --follow-symlinks  follow symlinks and junctions (loop-protected)\n"
         "      --include-cloud    also read cloud placeholders (triggers downloads!)\n"
-        "      --dry-run          report only (the default; nothing is modified)\n"
+        "\n"
+        "Actions (at least one copy of every group is always kept):\n"
+        "      --delete           permanently delete duplicates (asks per group)\n"
+        "      --hardlink         replace duplicates by hardlinks to the kept copy\n"
+        "      --keep POLICY      which copy to keep: oldest, newest or shortest (path)\n"
+        "      --yes              apply --keep without asking (requires --keep)\n"
+        "      --dry-run          show what an action would do; change nothing\n"
+        "\n"
         "  -q, --quiet            do not print warnings to stderr\n"
         "  -v, --verbose          print extra diagnostics to stderr\n"
         "  -h, --help             show this help\n"
         "  -V, --version          show version\n"
         "\n"
         "Exit status: 0 no duplicates, 1 duplicates found,\n"
-        "             2 some paths could not be read, 3 usage or fatal error.\n",
+        "             2 some paths could not be read or an action was skipped/failed,\n"
+        "             3 usage or fatal error.\n",
         out);
 }
 
@@ -74,7 +82,8 @@ static int parse_uint(const char *s, unsigned *out) {
 
 enum opt_id {
     OPT_THREADS, OPT_FORMAT, OPT_OUTPUT, OPT_MIN_SIZE, OPT_MAX_SIZE, OPT_INCLUDE_EMPTY,
-    OPT_FOLLOW, OPT_CLOUD, OPT_QUIET, OPT_VERBOSE, OPT_HELP, OPT_VERSION, OPT_DRY_RUN, OPT_NOT_YET
+    OPT_FOLLOW, OPT_CLOUD, OPT_QUIET, OPT_VERBOSE, OPT_HELP, OPT_VERSION, OPT_DRY_RUN, OPT_DELETE,
+    OPT_HARDLINK, OPT_KEEP, OPT_YES
 };
 
 typedef struct {
@@ -97,12 +106,11 @@ static const opt_def OPTS[] = {
     {"verbose", 'v', false, OPT_VERBOSE},
     {"help", 'h', false, OPT_HELP},
     {"version", 'V', false, OPT_VERSION},
-    /* Planned (ARCHITECTURE.md §7.3-7.5) but not part of this build. */
-    {"delete", 0, false, OPT_NOT_YET},
-    {"hardlink", 0, false, OPT_NOT_YET},
-    {"keep", 0, true, OPT_NOT_YET},
-    {"yes", 0, false, OPT_NOT_YET},
-    {"dry-run", 0, false, OPT_DRY_RUN}, /* the default; accepted for clarity */
+    {"delete", 0, false, OPT_DELETE},
+    {"hardlink", 0, false, OPT_HARDLINK},
+    {"keep", 0, true, OPT_KEEP},
+    {"yes", 0, false, OPT_YES},
+    {"dry-run", 0, false, OPT_DRY_RUN},
 };
 #define N_OPTS (sizeof OPTS / sizeof OPTS[0])
 
@@ -144,10 +152,27 @@ static int apply(fd_cli *cli, const opt_def *o, const char *name, const char *ar
     case OPT_VERBOSE: cli->verbose = true; return 0;
     case OPT_HELP: cli->help = true; return 0;
     case OPT_VERSION: cli->version = true; return 0;
-    case OPT_DRY_RUN: return 0;
-    case OPT_NOT_YET:
-        snprintf(err, cap, "--%s is not available yet: this build only reports duplicates", name);
-        return -1;
+    case OPT_DRY_RUN: cli->dry_run = true; return 0;
+    case OPT_DELETE:
+    case OPT_HARDLINK: {
+        fd_action a = o->id == OPT_DELETE ? FD_ACTION_DELETE : FD_ACTION_HARDLINK;
+        if (cli->action != FD_ACTION_NONE && cli->action != a) {
+            snprintf(err, cap, "--delete and --hardlink cannot be combined");
+            return -1;
+        }
+        cli->action = a;
+        return 0;
+    }
+    case OPT_KEEP:
+        if (strcmp(arg, "oldest") == 0) cli->keep = FD_KEEP_OLDEST;
+        else if (strcmp(arg, "newest") == 0) cli->keep = FD_KEEP_NEWEST;
+        else if (strcmp(arg, "shortest") == 0) cli->keep = FD_KEEP_SHORTEST;
+        else {
+            snprintf(err, cap, "unknown --keep policy '%s' (expected oldest, newest or shortest)", arg);
+            return -1;
+        }
+        return 0;
+    case OPT_YES: cli->yes = true; return 0;
     }
     return -1;
 }
@@ -230,6 +255,14 @@ int fd_cli_parse(int argc, char **argv, fd_cli *cli, char *err, size_t cap) {
         return -1;
     }
     if (cli->include_empty) cli->min_size = 0;
+    if ((cli->keep != FD_KEEP_NONE || cli->yes) && cli->action == FD_ACTION_NONE) {
+        snprintf(err, cap, "--keep and --yes need an action (--delete or --hardlink)");
+        return -1;
+    }
+    if (cli->yes && cli->keep == FD_KEEP_NONE) {
+        snprintf(err, cap, "--yes requires --keep to say which copy to keep");
+        return -1;
+    }
     if (cli->max_size && cli->max_size < cli->min_size) {
         snprintf(err, cap, "--max-size is smaller than --min-size");
         return -1;
@@ -320,6 +353,17 @@ int fd_app_main(int argc, char **argv) {
             rc = FD_EXIT_PARTIAL;
         } else {
             rc = res.n_groups ? FD_EXIT_DUPS : FD_EXIT_NO_DUPS;
+        }
+        if (rc != FD_EXIT_USAGE && cli.action != FD_ACTION_NONE && res.n_groups) {
+            if (out != stdout) fflush(out); /* the report is complete before acting */
+            fd_action_opts ao = {cli.action, cli.keep, cli.yes, cli.dry_run, stdin, stderr};
+            fd_action_stats as;
+            if (fd_actions_run(&res, &ao, &as) != FD_OK) {
+                fprintf(stderr, "fastdedup: fatal: out of memory during actions\n");
+                rc = FD_EXIT_USAGE;
+            } else if (as.failed || as.skipped_changed || as.skipped_xdev) {
+                rc = FD_EXIT_PARTIAL;
+            }
         }
     }
 

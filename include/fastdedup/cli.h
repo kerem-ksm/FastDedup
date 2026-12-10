@@ -8,12 +8,13 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "fastdedup/actions.h"
 #include "fastdedup/report.h"
 
 /* Exit codes (ARCHITECTURE.md §6.4) */
 #define FD_EXIT_NO_DUPS 0
 #define FD_EXIT_DUPS 1
-#define FD_EXIT_PARTIAL 2 /* some paths could not be read */
+#define FD_EXIT_PARTIAL 2 /* some paths could not be read, or an action was skipped/failed */
 #define FD_EXIT_USAGE 3   /* usage or fatal error */
 
 #define FD_MAX_THREADS 256u
@@ -28,6 +29,9 @@ typedef struct fd_cli {
     uint64_t min_size;
     uint64_t max_size;  /* 0 = unlimited */
     bool include_empty, follow_symlinks, include_cloud;
+    fd_action action;   /* --delete / --hardlink */
+    fd_keep keep;       /* --keep */
+    bool yes, dry_run;  /* --yes, --dry-run */
     bool quiet, verbose, help, version;
 } fd_cli;
 

@@ -121,7 +121,7 @@ static void test_cli_parse(void) {
 
     const char *bad[][3] = {
         {"fd", "-j", "0"},          {"fd", "-j", "257"},      {"fd", "-j", "4K"},
-        {"fd", "--format", "xml"},  {"fd", "--bogus", "x"},   {"fd", "--delete", "x"},
+        {"fd", "--format", "xml"},  {"fd", "--bogus", "x"},   {"fd", "--yes", "x"},
         {"fd", "--keep", "oldest"}, {"fd", "--min-size", "x"}, {"fd", "-Z", "x"},
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
@@ -237,8 +237,8 @@ static void test_app_end_to_end(void) {
     char *missing = fdt_join(root, "missing");
     const char *am[] = {"fastdedup", "-q", "-o", txt, missing, data};
     CHECK_EQ_U64(fd_app_main(6, (char **)am), FD_EXIT_PARTIAL);
-    const char *au[] = {"fastdedup", "--delete", data};
-    CHECK_EQ_U64(fd_app_main(3, (char **)au), FD_EXIT_USAGE);
+    const char *au[] = {"fastdedup", "--delete", "--yes", data}; /* --yes needs --keep */
+    CHECK_EQ_U64(fd_app_main(4, (char **)au), FD_EXIT_USAGE);
     const char *ab[] = {"fastdedup"};
     CHECK_EQ_U64(fd_app_main(1, (char **)ab), FD_EXIT_USAGE);
 
