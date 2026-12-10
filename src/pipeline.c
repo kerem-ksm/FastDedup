@@ -208,6 +208,7 @@ static fd_err emit_group(pipe_ctx *c, const cand *cands, uint32_t head, uint32_t
         const char *p = entry_path(c, ei);
         if (!p || !(df->path = fd_arena_strdup(&r->arena, p))) return FD_E_NOMEM;
         df->mtime_ns = s->entries[ei].mtime_ns;
+        df->id = s->entries[ei].id;
         uint32_t na = 0;
         for (uint32_t a = s->entries[ei].alias_next; a != FD_NONE; a = s->entries[a].alias_next) na++;
         df->n_aliases = na;
@@ -407,6 +408,9 @@ static fd_err stage1(pipe_ctx *c, uint32_t *list, uint32_t *n_list) {
                     continue;
                 }
                 E[i].id = st.id;
+                /* Handle-based mtime: NTFS directory entries (FindFirstFile) can
+                 * lag behind, and actions re-check against this value. */
+                E[i].mtime_ns = st.mtime_ns;
                 E[i].flags |= FD_ENT_HAS_ID;
             }
             bool ins;

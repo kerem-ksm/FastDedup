@@ -67,6 +67,7 @@ endif()
 # Core library (everything except main.c, so tests can link against it)
 # ---------------------------------------------------------------------------
 set(FASTDEDUP_CORE_SOURCES
+    src/actions.c
     src/arena.c
     src/cli.c
     src/hashtable.c

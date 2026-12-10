@@ -35,7 +35,8 @@ typedef struct fd_pipeline_stats {
 
 typedef struct fd_dup_file {
     const char *path;
-    int64_t mtime_ns;
+    int64_t mtime_ns;    /* as seen by the scan: re-checked before any action */
+    fd_identity id;      /* physical identity, shared by its aliases */
     const char **aliases; /* other paths of the same physical file (hardlinks), sorted */
     uint32_t n_aliases;
 } fd_dup_file;

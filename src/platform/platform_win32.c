@@ -451,6 +451,17 @@ fd_err fd_hardlink_create(const char *existing, const char *new_path) {
     return e;
 }
 
+fd_err fd_rename_replace(const char *src, const char *dst) {
+    wchar_t *ws = widen(src, true);
+    wchar_t *wd = widen(dst, true);
+    fd_err e = FD_E_NOMEM;
+    /* No MOVEFILE_COPY_ALLOWED: a cross-volume move must fail, not copy. */
+    if (ws && wd) e = MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING) ? FD_OK : last_err();
+    free(ws);
+    free(wd);
+    return e;
+}
+
 fd_err fd_symlink_create(const char *target, const char *link_path, bool target_is_dir) {
     wchar_t *wt = widen(target, false); /* stored verbatim inside the link */
     wchar_t *wl = widen(link_path, true);

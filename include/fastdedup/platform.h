@@ -112,6 +112,10 @@ fd_err fd_rmdir(const char *path);
 fd_err fd_remove_file(const char *path); /* also removes file/dir symlinks */
 fd_err fd_hardlink_create(const char *existing, const char *new_path);
 fd_err fd_symlink_create(const char *target, const char *link_path, bool target_is_dir);
+/* Atomically replace dst with src (same directory/volume): POSIX rename(),
+ * Win32 MoveFileExW(MOVEFILE_REPLACE_EXISTING). Either dst is the old file or
+ * the new one; it never disappears. Cross-volume: FD_E_NOTSUP. */
+fd_err fd_rename_replace(const char *src, const char *dst);
 
 /* --- Process / system --- */
 fd_err fd_temp_dir(char **out); /* malloc'd, no trailing separator */

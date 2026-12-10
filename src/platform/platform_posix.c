@@ -239,6 +239,10 @@ fd_err fd_hardlink_create(const char *existing, const char *new_path) {
     return link(existing, new_path) == 0 ? FD_OK : map_errno(errno);
 }
 
+fd_err fd_rename_replace(const char *src, const char *dst) {
+    return rename(src, dst) == 0 ? FD_OK : map_errno(errno);
+}
+
 fd_err fd_symlink_create(const char *target, const char *link_path, bool target_is_dir) {
     (void)target_is_dir;
     return symlink(target, link_path) == 0 ? FD_OK : map_errno(errno);
