@@ -1,6 +1,6 @@
 # FastDedup — Mimari Tasarım
 
-> Sürüm: 0.1 (taslak) · Durum: onay bekliyor · Hedef dil: C11 · Platformlar: Windows (MSVC/MinGW), Linux, macOS, *BSD
+> Sürüm: 1.0 · Durum: v1 kararları kesinleşti (bkz. §11) · Hedef dil: C11 · Platformlar: Windows (MSVC/MinGW), Linux, macOS, *BSD
 
 ## 1. Amaç ve Kapsam
 
@@ -16,7 +16,8 @@ Kapsam dışı (v1): bulanık/benzer dosya tespiti, blok düzeyinde dedup, ağ �
 2. **Metadata önce, içerik sonra.** `stat` bilgisi bedavaya yakındır; içerik okumak pahalıdır.
 3. **Paylaşımsız sıcak yol.** İş parçacıkları kendi arena'larına yazar; kilitler yalnızca aşama sınırlarında.
 4. **Platform kodu izole.** `src/platform/` dışında tek bir `#ifdef _WIN32` olmamalıdır.
-5. **Sıfır harici bağımlılık.** SHA-256, hash tablosu, thread pool vb. projede yer alır (bkz. Open Questions #1).
+5. **Sıfır harici bağımlılık.** SHA-256, hash tablosu, thread pool vb. projede yer alır;
+   OpenSSL/BCrypt gibi sistem kripto kütüphaneleri de kullanılmaz (bkz. §11, D-1).
 
 ---
 
@@ -89,8 +90,10 @@ tipik olarak %1–10 aralığına indirir.
   - Baş ve son bloklar örtüşüyorsa (4 KiB < size < 8 KiB) tek okuma yapılır.
 - Neden baş **ve** son? Birçok format (ZIP, MP4, PDF, ISO) aynı başlık şablonunu paylaşır ama sonları
   (index/trailer/moov) farklıdır; yalnızca baş kontrolü bu dosyaları Stage 3'e gereksiz yere taşır.
-- Anahtar: `(size, partial_hash)`. Thread pool ile paralel; ancak I/O deseni rastgele erişim olduğundan
-  HDD'de thread sayısı düşük tutulur (Open Questions #2).
+- Kısmi hash algoritması da **SHA-256**'dır (D-1): `SHA-256(ilk 4 KiB ‖ son 4 KiB)`. 8 KiB'lık veride
+  hash maliyeti seek maliyetinin yanında önemsizdir.
+- Anahtar: `(size, partial_hash)`. Thread pool ile paralel; iş parçacığı sayısı `-j` ile belirlenir
+  (D-2). HDD'de düşük `-j` önerilir; otomatik disk türü tespiti v2'ye bırakıldı (§12).
 
 ### Stage 3 — Paralel tam SHA-256
 
@@ -184,11 +187,11 @@ void      fd_close    (fd_file *f);
 
 /* Eylemler */
 int       fd_unlink      (const char *path);
-int       fd_hardlink_replace(const char *target, const char *victim); /* atomik, §7.4 */
+int       fd_hardlink_replace(const char *target, const char *victim); /* atomik, §7.5 */
 int       fd_same_volume (const char *a, const char *b);
 
 /* Eşzamanlılık */
-fd_thread / fd_mutex / fd_cond / fd_atomic_*  ve  fd_cpu_count(), fd_is_rotational(path)
+fd_thread / fd_mutex / fd_cond / fd_atomic_*  ve  fd_cpu_count()
 ```
 
 ### 5.1 Windows (`platform_win32.c`)
@@ -200,8 +203,8 @@ fd_thread / fd_mutex / fd_cond / fd_atomic_*  ve  fd_cpu_count(), fd_is_rotation
 | Kimlik | `CreateFileW(0 erişim, FILE_SHARE_READ\|WRITE\|DELETE, FILE_FLAG_BACKUP_SEMANTICS\|FILE_FLAG_OPEN_REPARSE_POINT)` + `GetFileInformationByHandle` → `dwVolumeSerialNumber` + `nFileIndexHigh/Low`, `nNumberOfLinks`. ReFS için `GetFileInformationByHandleEx(FileIdInfo)` ile 128-bit `FILE_ID_128` |
 | Okuma | `CreateFileW(GENERIC_READ, FILE_FLAG_SEQUENTIAL_SCAN)`, `ReadFile` + `OVERLAPPED.Offset` (pread eşdeğeri) |
 | Hardlink | `CreateHardLinkW` + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` |
+| Silme | `DeleteFileW` (kalıcı, D-3) |
 | Thread | `CreateThread`, `SRWLOCK`, `CONDITION_VARIABLE`, `Interlocked*` |
-| Dönen disk tespiti | `IOCTL_STORAGE_QUERY_PROPERTY` / `StorageDeviceSeekPenaltyProperty` |
 
 - **UTF-16 ↔ UTF-8:** API sınırında `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS)` /
   `WideCharToMultiByte(CP_UTF8)`. NTFS adlarında eşlenmemiş surrogate'ler olabileceğinden dönüşüm
@@ -223,8 +226,8 @@ fd_thread / fd_mutex / fd_cond / fd_atomic_*  ve  fd_cpu_count(), fd_is_rotation
 | Kimlik | `st_dev` + `st_ino`, `st_nlink` |
 | Okuma | `open(O_RDONLY\|O_CLOEXEC [\|O_NOATIME])`, `pread`, `posix_fadvise` (Linux), `F_RDAHEAD`/`F_NOCACHE` (macOS) |
 | Hardlink | `link(target, tmp)` + `rename(tmp, victim)` (atomik) |
+| Silme | `unlink` (kalıcı, D-3) |
 | Thread | `pthread_*`, C11 `<stdatomic.h>` |
-| Dönen disk tespiti | Linux: `/sys/dev/block/<maj>:<min>/queue/rotational`; diğerleri: bilinmiyor → SSD varsay |
 
 - Dosya adları POSIX'te keyfi bayt dizileridir; geçersiz UTF-8 adlar olduğu gibi taşınır, yalnızca
   JSON/CSV çıktısında kaçışlanır.
@@ -329,9 +332,29 @@ JSON çıktısı akış (streaming) halinde yazılır; tüm rapor bellekte tutul
 - **Değişmez kural:** bir grubun en az bir üyesi her zaman korunur; bu, kod düzeyinde bir assert ile
   de garanti altına alınır.
 - Silmeden önce §6.5 doğrulaması yapılır.
-- Etkileşimsiz kullanım (`--keep oldest|newest|shortest-path|first` + `--yes`) Open Questions #3'e bağlı.
+- Silme **kalıcıdır** (`unlink` / `DeleteFileW`); Geri Dönüşüm Kutusu / Trash kullanılmaz (D-3).
+  Etkileşimli modda ilk silmeden önce bu açıkça uyarılır.
 
-### 7.4 `--hardlink`
+### 7.4 Etkileşimsiz toplu silme: `--keep <politika> --yes`
+
+Otomasyon ve testler için. `--keep` hangi kopyanın **korunacağını** belirler, geri kalanlar silinir:
+
+| Politika | Korunan dosya | Eşitlik bozma |
+|---|---|---|
+| `oldest` | En küçük mtime | sonra en kısa yol, sonra sözlük sırası |
+| `newest` | En büyük mtime | sonra en kısa yol, sonra sözlük sırası |
+| `shortest` | En kısa tam yol (bayt) | sonra sözlük sırası |
+
+- `--keep` verilip `--yes` verilmezse: politika her grup için **öneri** olarak gösterilir, onay yine sorulur.
+- `--yes` yalnızca `--keep` ile birlikte geçerlidir; tek başına kullanım hatası (çıkış kodu 3).
+- Eşitlik bozma tam deterministik olduğundan aynı girdi her zaman aynı dosyayı korur (testlenebilir).
+- **Güvenlik kuralı her modda geçerlidir:** silme listesi, grubun tüm üyelerini kapsayamaz.
+  `actions.c` içinde silme öncesi `kept_count >= 1` kontrolü başarısız olursa grup atlanır ve hata
+  raporlanır (assert'e ek olarak release derlemede de etkin olan çalışma zamanı kontrolü).
+- Hardlink alias'ları (§6.2) ayrı fiziksel kopya sayılmaz: korunan dosyanın alias'ı silinmez; silinecek
+  bir kopyanın alias'ları ise tek fiziksel dosya olarak birlikte ele alınır ve ayrıca listelenir.
+
+### 7.5 `--hardlink`
 
 - Gruptaki tutulan dosya *T*, diğerleri *V₁…Vₙ*. Her *Vᵢ* için:
   1. Aynı dizinde geçici ad: `link(T, Vᵢ.fdtmp.XXXX)`,
@@ -376,7 +399,7 @@ FastDedup/
 │   ├── main.c              # yalnızca cli → pipeline → report → actions orkestrasyonu
 │   ├── cli.c               # argüman ayrıştırma (getopt'a bağımlı değil, taşınabilir)
 │   ├── arena.c  strpool.c  hashtable.c  threadpool.c
-│   ├── sha256.c            # taşınabilir referans; ileride SHA-NI / ARMv8 hızlandırma
+│   ├── sha256.c            # taşınabilir referans (FIPS 180-4); SHA-NI / ARMv8 v2'de (§12)
 │   ├── walker.c            # Stage 0
 │   ├── pipeline.c          # Stage 1–3
 │   ├── report.c            # text / JSON / CSV
@@ -401,7 +424,7 @@ Testler bağımlılıksız minimal bir assert makrosu ile yazılır ve CTest ile
 ```
 fastdedup [SEÇENEKLER] <yol>...
 
-  -j, --threads N          İşçi sayısı (varsayılan: otomatik, bkz. Open Questions #2)
+  -j, --threads N          İşçi sayısı (varsayılan: min(çekirdek sayısı, 8); bkz. D-2)
       --min-size BOYUT     Varsayılan 1 (boş dosyalar hariç)
       --max-size BOYUT
       --include-empty      0 baytlık dosyaları tek grup olarak raporla
@@ -413,41 +436,62 @@ fastdedup [SEÇENEKLER] <yol>...
   -f, --format FMT         text | json | csv
   -o, --output DOSYA
       --dry-run            Yalnızca raporla (varsayılan)
-      --delete             Etkileşimli silme
+      --delete             Kalıcı silme (varsayılan: her grup için etkileşimli onay)
+      --keep POLİTİKA      oldest | newest | shortest — korunacak kopyayı seç
+      --yes                --keep ile birlikte: onay sormadan uygula
       --hardlink           Kopyaları hardlink ile değiştir
   -q, --quiet / -v, --verbose
 ```
 
 ---
 
-## 11. Open Questions
+## 11. v1 Kararları (Decision Log)
 
-Aşağıdaki kararlar uygulamaya başlamadan önce netleşmeli:
+İlk taslaktaki açık sorular aşağıdaki şekilde kapatıldı.
 
-### OQ-1: Hash algoritmaları ve bağımlılık politikası
+### D-1: Hash algoritması — her iki aşamada SHA-256, sıfır bağımlılık
 
-- **Seçenek A (önerilen):** Her iki aşamada da projeye gömülü kendi **SHA-256** implementasyonumuz;
-  sıfır bağımlılık. Stage 2'de hash maliyeti 8 KiB/dosya olduğu için algoritma hızı önemsizdir — maliyet
-  seek'tir. Stage 3 için ileride x86 SHA-NI / ARMv8 SHA2 yolları eklenir (~2 GB/s, çoğu diskten hızlı).
-- **Seçenek B:** Stage 2 ve opsiyonel olarak Stage 3 için **XXH3-128** (vendored, tek başlık),
-  SHA-256 yalnızca raporda kriptografik özet isteyenler için (`--sha256`). Daha hızlı CPU yolu, ama
-  ek bir 3. parti kod ve "rapordaki hash ne?" sorusu.
-- Karar: A mı B mi? Ayrıca OpenSSL/BCrypt gibi sistem kütüphanelerine izin var mı?
+- Stage 2 (`SHA-256(ilk 4 KiB ‖ son 4 KiB)`) ve Stage 3 (tam içerik) **aynı, projeye ait SHA-256**
+  implementasyonunu kullanır (`src/sha256.c`, FIPS 180-4). OpenSSL, BCrypt/CNG, CommonCrypto vb.
+  sistem kütüphaneleri ve vendored 3. parti kod (xxHash vb.) **kullanılmaz**.
+- Doğrulama: NIST FIPS 180-4 / CAVP test vektörleri (boş mesaj, `"abc"`, 448-bit ve 896-bit mesajlar,
+  1 000 000 × `'a'`) ve blok sınırı (55/56/63/64/65 bayt) testleri; artımlı (streaming) besleme ile tek
+  seferde besleme aynı özeti üretmelidir.
+- Raporda gösterilen özet her zaman tam içeriğin SHA-256'sıdır (≤ 8 KiB dosyalarda Stage 2 özeti zaten
+  tam içeriktir; > 8 KiB dosyalarda kısmi özet raporlanmaz).
 
-### OQ-2: I/O eşzamanlılığı — HDD ve SSD için varsayılan thread sayısı
+### D-2: I/O eşzamanlılığı — yalnızca `-j <N>`
 
-- SSD/NVMe'de yüksek kuyruk derinliği (`N = 2×çekirdek`) verimi artırır; **dönen diskte (HDD) paralel
-  okuma seek fırtınasına yol açar** ve tek thread'den yavaş olabilir.
-- **Öneri:** Kök başına cihaz türünü otomatik tespit et (§5), cihaz başına ayrı I/O kuyruğu: HDD → 1–2
-  okuyucu ve Stage 3'te dosyaları fiziksel sıraya yakın (inode / dizin sırası) işleme; SSD → N okuyucu.
-  `-j` her zaman bunu ezer.
-- Karar: otomatik tespit + cihaz başına kuyruk v1'e girsin mi, yoksa v1 sadece `-j` (varsayılan =
-  çekirdek sayısı) ile mi çıksın?
+- v1'de disk türü tespiti **yoktur**. İş parçacığı sayısı `-j/--threads N` ile verilir.
+- Varsayılan: `min(fd_cpu_count(), 8)`. Üst sınır 8'dir çünkü bu iş I/O bağımlıdır; daha fazla thread
+  SSD'de getiri sağlamaz, HDD'de ise seek fırtınasını büyütür. `-j` ile verilen değer 1–256 aralığında
+  kabul edilir; dışındaki değerler kullanım hatasıdır.
+- HDD kullanıcıları için dokümantasyon önerisi: `-j 1` veya `-j 2`.
+- Uygulama sırası: çekirdek motor önce **tek iş parçacıklı** yazılır ve doğrulanır; thread pool
+  (§8) aynı arayüzün arkasına sonradan eklenir. Tek iş parçacıklı çıktı, çok iş parçacıklı sürüm için
+  referans (oracle) olarak kullanılır.
 
-### OQ-3: `--delete` semantiği
+### D-3: `--delete` — kalıcı silme, etkileşimli varsayılan, `--keep` + `--yes` toplu mod
 
-- Silme **kalıcı** (`unlink` / `DeleteFileW`) mı olsun, yoksa **Geri Dönüşüm Kutusu / Trash**'e mi
-  taşınsın (Windows `IFileOperation`, freedesktop Trash spec, macOS `NSFileManager trashItem`)? İkincisi
-  daha güvenli ama COM/Objective-C bağımlılığı ve platform başına ek kod getirir.
-- Etkileşimsiz toplu silme (`--keep <politika> --yes`) v1'de olsun mu, yoksa silme yalnızca
-  etkileşimli mi kalsın?
+- Silme kalıcıdır: POSIX `unlink`, Windows `DeleteFileW`. Geri Dönüşüm Kutusu / Trash entegrasyonu
+  v1 kapsamında değildir.
+- `--delete` tek başına: her grup için etkileşimli onay (§7.3).
+- `--delete --keep <oldest|newest|shortest> [--yes]`: deterministik politika ile toplu silme (§7.4).
+- Bir gruptaki tüm kopyaların silinmesini engelleyen güvenlik kuralı **her modda** ve release
+  derlemede de etkindir.
+
+---
+
+## 12. Future Work (v2)
+
+- **Disk türü (HDD/SSD) otomatik tespiti ve cihaz başına I/O kuyrukları.**
+  - Windows: `IOCTL_STORAGE_QUERY_PROPERTY` + `StorageDeviceSeekPenaltyProperty`.
+  - Linux: `/sys/dev/block/<maj>:<min>/queue/rotational`; diğer POSIX: bilinmiyor → SSD varsay.
+  - HDD → kök/cihaz başına 1–2 okuyucu ve Stage 3'te dosyaları fiziksel sıraya yakın (inode / dizin
+    sırası, mümkünse `FIEMAP` / `FSCTL_GET_RETRIEVAL_POINTERS`) işleme; SSD → `-j` kadar okuyucu.
+  - `-j` her zaman otomatik değeri ezer.
+- **Donanım hızlandırmalı SHA-256:** x86 SHA-NI ve ARMv8 SHA2 yolları, çalışma zamanında CPUID ile seçim.
+- **Geri Dönüşüm Kutusu / Trash desteği** (`--trash`): Windows `IFileOperation`, freedesktop Trash spec,
+  macOS `trashItemAtURL`.
+- **Aşamalar arası akış (pipelining):** boyut grupları tamamlandıkça Stage 2'ye beslenmesi.
+- **Önbellek:** `(dev, file_id, size, mtime) → sha256` kalıcı önbelleği ile tekrarlanan taramaların hızlanması.
