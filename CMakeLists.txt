@@ -70,6 +70,7 @@ set(FASTDEDUP_CORE_SOURCES
     src/arena.c
     src/hashtable.c
     src/pathpool.c
+    src/sha256.c
 )
 
 add_library(fastdedup_core STATIC ${FASTDEDUP_CORE_SOURCES})
@@ -90,4 +91,5 @@ if(FASTDEDUP_BUILD_TESTS)
     fastdedup_add_test(test_arena)
     fastdedup_add_test(test_pathpool)
     fastdedup_add_test(test_hashtable)
+    fastdedup_add_test(test_sha256)
 endif()
