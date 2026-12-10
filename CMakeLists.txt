@@ -72,6 +72,7 @@ set(FASTDEDUP_CORE_SOURCES
     src/pathpool.c
     src/sha256.c
     src/utf.c
+    src/walker.c
     src/platform/platform_common.c
 )
 
