@@ -135,7 +135,7 @@ Hedef: 10 milyon dosyalık ağaçta **< 1 GiB** RSS.
 - Silme gerekmez (aşamalar tabloyu baştan kurar) → tombstone karmaşıklığı yok.
 - Aşamalar arası tablolar yeniden kullanılır (`ht_clear`, allocation tutulur).
 
-### 4.3 Yol saklama: ağaç sıkıştırmalı string pool (`strpool.h`)
+### 4.3 Yol saklama: ağaç sıkıştırmalı string pool (`pathpool.h`)
 
 Tam yolları ayrı ayrı saklamak (`/home/u/photos/2024/IMG_0001.jpg` × milyon) bellek israfıdır. Bunun
 yerine:
@@ -311,19 +311,34 @@ taranan dosya/dizin, her aşamada elenen aday sayısı, okunan toplam bayt, sür
 ```json
 {
   "version": 1,
+  "tool": "fastdedup 0.1.0",
   "roots": ["/data"],
-  "summary": { "files_scanned": 1204331, "groups": 812, "duplicate_files": 2140,
-               "reclaimable_bytes": 18234990011, "bytes_read": 2201001200, "errors": 3 },
+  "summary": {
+    "files_scanned": 1204331, "dirs_scanned": 50211, "bytes_scanned": 912345678901,
+    "empty_skipped": 310, "size_filtered": 0, "symlinks_skipped": 12, "broken_symlinks": 0,
+    "cloud_skipped": 0, "special_skipped": 0, "dirs_revisited": 0,
+    "stage1_candidates": 402113, "hardlinks_collapsed": 7, "stage2_candidates": 402106,
+    "stage2_final": 1830, "stage3_candidates": 4120, "bytes_read": 22010012000,
+    "groups": 812, "duplicate_files": 2140, "reclaimable_bytes": 18234990011,
+    "errors": 1, "elapsed_seconds": 41.207
+  },
   "groups": [
-    { "size": 52428800, "sha256": "9f86d0…", "files": ["/data/a.iso", "/data/b/a.iso"],
-      "hardlink_aliases": { "/data/a.iso": ["/data/link_to_a.iso"] } }
+    {"size": 52428800, "sha256": "9f86d081…", "files": [
+      {"path": "/data/a.iso", "mtime_ns": 1733788800000000000, "hardlinks": ["/data/link_to_a.iso"]},
+      {"path": "/data/b/a.iso", "mtime_ns": 1733792400000000000, "hardlinks": []}
+    ]}
   ],
-  "errors": [ { "path": "/data/secret", "error": "permission denied" } ]
+  "errors": [ {"path": "/data/secret", "op": "open directory", "error": "permission denied"} ]
 }
 ```
 
-CSV: her satır bir dosya — `group_id,size,sha256,path,is_hardlink_alias`. RFC 4180 kaçışlaması.
-JSON çıktısı akış (streaming) halinde yazılır; tüm rapor bellekte tutulmaz.
+- `files[]` yalnızca **farklı fiziksel** dosyaları içerir; aynı dosyanın diğer yolları (hardlink) o
+  dosyanın `hardlinks` dizisindedir ve `duplicate_files` / `reclaimable_bytes` hesabına girmez.
+- Yollar UTF-8'dir; Windows'taki eşlenmemiş surrogate'ler `\uD8xx`, UTF-8 olmayan POSIX baytları
+  `�` olarak yazılır.
+- CSV: her satır bir yol — `group_id,size,sha256,path,is_hardlink_alias` (alias satırları `1`),
+  CRLF satır sonu, RFC 4180 kaçışlaması.
+- Rapor gruplar üzerinden doğrudan dosyaya yazılır; ayrıca bir JSON ağacı kurulmaz.
 
 ### 7.3 `--delete` (etkileşimli)
 
@@ -386,40 +401,58 @@ main ──▶ walker pool (N_walk) ──barrier──▶ Stage1 (tek thread, h
 
 ---
 
-## 9. Modül / Dosya Düzeni (planlanan)
+## 9. Modül / Dosya Düzeni
+
+`[v1]` = mevcut, tek iş parçacıklı çekirdek; `[sonraki]` = planlanan.
 
 ```
 FastDedup/
-├── CMakeLists.txt
-├── include/fastdedup/      # modüller arası başlıklar
-│   ├── arena.h  strpool.h  hashtable.h  threadpool.h
-│   ├── sha256.h  walker.h  pipeline.h  report.h  actions.h  cli.h
-│   └── platform.h
+├── CMakeLists.txt          # fastdedup_core (statik kütüphane) + fastdedup.exe + CTest
+├── include/fastdedup/
+│   ├── arena.h  pathpool.h  hashtable.h  sha256.h  utf.h     [v1]
+│   ├── platform.h  walker.h  pipeline.h  report.h  cli.h     [v1]
+│   ├── version.h                                            [v1]
+│   └── threadpool.h  actions.h                              [sonraki]
 ├── src/
-│   ├── main.c              # yalnızca cli → pipeline → report → actions orkestrasyonu
-│   ├── cli.c               # argüman ayrıştırma (getopt'a bağımlı değil, taşınabilir)
-│   ├── arena.c  strpool.c  hashtable.c  threadpool.c
-│   ├── sha256.c            # taşınabilir referans (FIPS 180-4); SHA-NI / ARMv8 v2'de (§12)
+│   ├── main.c              # konsol/argv hazırlığı → fd_app_main()
+│   ├── cli.c               # argüman ayrıştırma (getopt'suz) + fd_app_main orkestrasyonu
+│   ├── arena.c             # §4.1
+│   ├── pathpool.c          # §4.3 ağaç sıkıştırmalı yol havuzu ("string pool")
+│   ├── hashtable.c         # §4.2 Robin Hood tablo
+│   ├── sha256.c            # FIPS 180-4 (D-1); SHA-NI / ARMv8 v2'de (§12)
+│   ├── utf.c               # UTF-16 ↔ WTF-8 (platformdan bağımsız, her yerde test edilir)
 │   ├── walker.c            # Stage 0
 │   ├── pipeline.c          # Stage 1–3
 │   ├── report.c            # text / JSON / CSV
-│   ├── actions.c           # --delete / --hardlink
+│   ├── threadpool.c  actions.c                              [sonraki]
 │   └── platform/
+│       ├── platform_common.c   # fd_err_str
 │       ├── platform_win32.c
 │       └── platform_posix.c
 ├── tests/
-│   ├── test_arena.c  test_hashtable.c  test_sha256.c (NIST vektörleri)
-│   ├── test_strpool.c  test_utf8.c (WTF-8 gidiş-dönüş)
-│   └── test_pipeline.c     # çalışma anında geçici ağaç kurar: kopyalar, hardlink, symlink döngüsü,
-│                           #  0 bayt, aynı başlık/farklı son, erişimi reddedilen dizin
+│   ├── test_util.h         # bağımlılıksız CHECK/REQUIRE makroları
+│   ├── fixture.h           # sistem temp dizininde geçici ağaçlar (yalnızca platform.h ile)
+│   ├── test_arena.c  test_pathpool.c  test_hashtable.c
+│   ├── test_sha256.c       # NIST FIPS 180-4 / CAVP vektörleri + blok sınırları
+│   ├── test_utf8.c         # WTF-8 gidiş-dönüş, eşlenmemiş surrogate'ler
+│   ├── test_platform.c     # listeleme, kimlik, hardlink, symlink, >260 karakter yollar
+│   ├── test_pipeline.c     # uçtan uca hat senaryoları (§6)
+│   └── test_cli.c          # ayrıştırma, JSON/CSV kaçışlama, fd_app_main çıkış kodları
 └── docs/ARCHITECTURE.md
 ```
 
-Testler bağımlılıksız minimal bir assert makrosu ile yazılır ve CTest ile çalıştırılır.
+Testler bağımlılıksız minimal bir assert makrosu ile yazılır ve CTest ile çalıştırılır. Symlink
+gerektiren testler, ortam symlink oluşturmaya izin vermiyorsa (Windows'ta Developer Mode kapalı ve
+yönetici değil) "skipped" yazarak atlanır.
 
 ---
 
-## 10. CLI Taslağı
+## 10. CLI
+
+v1 çekirdeğinde mevcut: `-j`, `--min-size`, `--max-size`, `--include-empty`, `--follow-symlinks`,
+`--include-cloud`, `-f`, `-o`, `--dry-run`, `-q`, `-v`, `-h`, `-V`. `-j` doğrulanır ama motor henüz tek
+iş parçacıklıdır. `--delete`, `--keep`, `--yes`, `--hardlink` tanınır ve "henüz yok" hatasıyla (çıkış
+kodu 3) reddedilir; `--exclude`, `--one-file-system`, `--paranoid` sonraki aşamalardadır.
 
 ```
 fastdedup [SEÇENEKLER] <yol>...
