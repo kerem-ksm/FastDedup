@@ -6,8 +6,8 @@ Dosyalar üç aşamada elenir: önce boyuta göre gruplanır, sonra ilk ve son 4
 en son yalnızca hâlâ eşleşenlerin tamamının SHA-256'sı alınır. Hardlink'ler kopya sayılmaz;
 symlink döngüleri ve OneDrive/bulut yer tutucuları güvenle ele alınır.
 
-> Durum: **v0.1 — yalnızca raporlama, tek iş parçacıklı çekirdek.** Diskte hiçbir şey
-> değiştirilmez. Silme/hardlink eylemleri ve çok iş parçacıklı motor sonraki aşamalardadır.
+> Durum: **v0.1** — çok iş parçacıklı hash motoru (`-j`), güvenli `--delete` / `--hardlink`.
+> Eylem bayrağı verilmedikçe diskte hiçbir şey değiştirilmez.
 > Tasarım: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Derleme
@@ -29,10 +29,29 @@ fastdedup [SEÇENEKLER] <yol>...
 fastdedup D:\Fotograflar                       # insan okunur rapor
 fastdedup -f json -o rapor.json D:\Arsiv E:\Yedek
 fastdedup -f csv --min-size 1M ~/Downloads
+fastdedup -j 2 E:\Yedek                          # HDD'de az thread daha hızlıdır
 fastdedup --help
 ```
 
-Çıkış kodları: `0` kopya yok, `1` kopya bulundu, `2` bazı yollar okunamadı, `3` kullanım/ölümcül hata.
+### Eylemler
+
+```sh
+fastdedup --delete D:\Fotograflar                         # her grup için hangi kopyanın kalacağını sorar
+fastdedup --delete --keep oldest D:\Fotograflar           # en eskiyi önerir, yine sorar
+fastdedup --delete --keep shortest --yes --dry-run D:\X   # ne silineceğini göster, dokunma
+fastdedup --delete --keep shortest --yes D:\X             # sormadan uygula
+fastdedup --hardlink --keep oldest --yes D:\X             # kopyaları hardlink'e çevir
+```
+
+- Bir gruptaki **en az bir kopya her zaman korunur**; tüm kopyaları kapsayan plan reddedilir.
+- Silme **kalıcıdır** (Geri Dönüşüm Kutusu kullanılmaz). Önce `--dry-run` ile bakın.
+- Her işlemden hemen önce hedef ve korunan dosyanın boyutu, mtime'ı ve dosya kimliği yeniden
+  kontrol edilir; tarama sonrası değişen dosyalar atlanır (çıkış kodu `2`).
+- `--hardlink` geçici bir link oluşturup atomik olarak yerine taşır; farklı disk/bölümdeki kopyalar
+  atlanır. Hardlink'li dosyalar tek veridir: birini düzenlemek hepsini değiştirir.
+
+Çıkış kodları: `0` kopya yok, `1` kopya bulundu, `2` bazı yollar okunamadı veya bir eylem
+atlandı/başarısız oldu, `3` kullanım/ölümcül hata.
 
 ## Lisans
 

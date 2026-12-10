@@ -294,17 +294,22 @@ fd_thread / fd_mutex / fd_cond / fd_atomic_*  ve  fd_cpu_count()
 
 | Mod | Bayrak | Diske yazar mı? |
 |---|---|---|
-| Raporlama (varsayılan) | `--dry-run` (örtük) | Hayır |
+| Raporlama (varsayılan) | — | Hayır |
+| Eylem önizleme | `--delete`/`--hardlink` + `--dry-run` | Hayır (tüm kontroller yapılır, "would …" yazılır) |
 | Makine okunur çıktı | `--format json\|csv\|text`, `--output <dosya>` | Yalnızca çıktı dosyası |
 | Etkileşimli silme | `--delete` | Evet, her grup için onayla |
 | Hardlink ile yer kazanma | `--hardlink` | Evet |
 
-`--delete` ve `--hardlink` birbirini dışlar.
+`--delete` ve `--hardlink` birbirini dışlar. Eylemler rapor tamamen yazıldıktan **sonra** çalışır;
+istemler ve eylem günlüğü stderr'e gider. Atlanan (değişmiş, farklı volume) veya başarısız olan her
+eylem çıkış kodunu `2` yapar.
 
 ### 7.1 Raporlama
 
 Metin çıktısı insan içindir (boyutlar `KiB/MiB`, grup başına geri kazanılabilir alan, özet). Sonda:
-taranan dosya/dizin, her aşamada elenen aday sayısı, okunan toplam bayt, süre ve hata sayısı.
+taranan dosya/dizin, her aşamada elenen aday sayısı, okunan toplam bayt ve hata sayısı.
+Raporlar süre içermez (aynı girdi + her `-j` → bayt bazında aynı rapor); geçen süre `-q` verilmedikçe
+stderr'e yazılır.
 
 ### 7.2 JSON / CSV
 
@@ -320,7 +325,7 @@ taranan dosya/dizin, her aşamada elenen aday sayısı, okunan toplam bayt, sür
     "stage1_candidates": 402113, "hardlinks_collapsed": 7, "stage2_candidates": 402106,
     "stage2_final": 1830, "stage3_candidates": 4120, "bytes_read": 22010012000,
     "groups": 812, "duplicate_files": 2140, "reclaimable_bytes": 18234990011,
-    "errors": 1, "elapsed_seconds": 41.207
+    "errors": 1
   },
   "groups": [
     {"size": 52428800, "sha256": "9f86d081…", "files": [
@@ -343,10 +348,16 @@ taranan dosya/dizin, her aşamada elenen aday sayısı, okunan toplam bayt, sür
 ### 7.3 `--delete` (etkileşimli)
 
 - Her grup için dosyalar numaralı listelenir; kullanıcı **tutulacak** dosyayı seçer (`1`, `2`, …),
-  `s` = grubu atla, `q` = çık.
-- **Değişmez kural:** bir grubun en az bir üyesi her zaman korunur; bu, kod düzeyinde bir assert ile
-  de garanti altına alınır.
-- Silmeden önce §6.5 doğrulaması yapılır.
+  `s` = grubu atla, `q` = çık; `--keep` verilmişse Enter politikanın önerisini kabul eder. Geçersiz
+  yanıt yeniden sorulur; **girdi sonu (EOF) `q` gibi ele alınır, asla onay sayılmaz.**
+- **Değişmez kural:** bir grubun en az bir üyesi her zaman korunur. `fd_actions_apply_group` planı
+  (silinecekler maskesi) hiçbir şeye dokunmadan önce `fd_plan_is_safe` ile denetler; tüm kopyaları
+  kapsayan plan her derleme türünde reddedilir (`FD_E_INVAL`).
+- **TOCTOU:** her silme/hardlink işleminden hemen önce hem hedefin hem korunan kopyanın türü, boyutu,
+  mtime'ı ve dosya kimliği (dev + 128-bit file ID / inode) taramadaki değerlerle karşılaştırılır.
+  Hedef değişmişse yalnızca o yol atlanır; korunan kopya değişmiş/silinmişse **grubun tamamı** atlanır
+  (aksi halde son kopya silinebilirdi). mtime, NTFS dizin girdileri gecikebildiği için Stage 1'de
+  handle üzerinden yenilenir.
 - Silme **kalıcıdır** (`unlink` / `DeleteFileW`); Geri Dönüşüm Kutusu / Trash kullanılmaz (D-3).
   Etkileşimli modda ilk silmeden önce bu açıkça uyarılır.
 
@@ -367,16 +378,21 @@ Otomasyon ve testler için. `--keep` hangi kopyanın **korunacağını** belirle
   `actions.c` içinde silme öncesi `kept_count >= 1` kontrolü başarısız olursa grup atlanır ve hata
   raporlanır (assert'e ek olarak release derlemede de etkin olan çalışma zamanı kontrolü).
 - Hardlink alias'ları (§6.2) ayrı fiziksel kopya sayılmaz: korunan dosyanın alias'ı silinmez; silinecek
-  bir kopyanın alias'ları ise tek fiziksel dosya olarak birlikte ele alınır ve ayrıca listelenir.
+  bir kopyanın alias'ları da (her biri ayrı TOCTOU kontrolüyle) silinir. Alan, ancak fiziksel kopyanın
+  **tüm** adları başarıyla işlendiyse "geri kazanıldı" sayılır.
 
 ### 7.5 `--hardlink`
 
 - Gruptaki tutulan dosya *T*, diğerleri *V₁…Vₙ*. Her *Vᵢ* için:
-  1. Aynı dizinde geçici ad: `link(T, Vᵢ.fdtmp.XXXX)`,
-  2. `rename(tmp, Vᵢ)` (Windows: `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`) — atomik değiştirme;
-     yarıda kesilirse *Vᵢ* ya eski haliyle ya da link olarak kalır, asla kaybolmaz.
-- Farklı volume'daki dosyalar hardlink'lenemez → grup volume'a göre alt gruplara ayrılır.
-- Dosya sistemi hardlink desteklemiyorsa (FAT32, exFAT, bazı ağ paylaşımları) o grup atlanır.
+  1. TOCTOU kontrolü (§7.3), *T* ile *Vᵢ*'nin aynı volume'da (`dev`) olduğunun kontrolü,
+  2. *Vᵢ*'nin dizininde kısa geçici ad: `link(T, .fdtmp-<pid>-<n>)`,
+  3. `fd_rename_replace(tmp, Vᵢ)` = POSIX `rename`, Windows `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`
+     (`COPY_ALLOWED` olmadan) — atomik değiştirme; yarıda kesilirse *Vᵢ* ya eski haliyle ya da link
+     olarak kalır, asla kaybolmaz. Rename başarısızsa geçici ad silinir, *Vᵢ* dokunulmamış kalır.
+  4. Son koşul: *Vᵢ*'nin kimliği artık *T*'ninkiyle aynı olmalı; değilse hata raporlanır.
+- Farklı volume'daki kopyalar (`EXDEV` / `ERROR_NOT_SAME_DEVICE` → `FD_E_NOTSUP`) temiz bir uyarıyla
+  atlanır, işlem diğer dosyalarla devam eder. Hardlink desteklemeyen dosya sistemleri (FAT32, exFAT,
+  bazı ağ paylaşımları) aynı şekilde atlanır.
 - **Uyarı (kullanıcıya gösterilir):** hardlink sonrası dosyalar tek veridir — birini düzenlemek
   hepsini değiştirir; izinler/sahiplik/mtime *T*'ninkine dönüşür.
 
@@ -385,34 +401,40 @@ Otomasyon ve testler için. `--keep` hangi kopyanın **korunacağını** belirle
 ## 8. Eşzamanlılık Modeli
 
 ```
-main ──▶ walker pool (N_walk) ──barrier──▶ Stage1 (tek thread, hızlı) ──▶
-         hash pool (N_io) : Stage2 işleri ──barrier──▶ Stage3 işleri ──barrier──▶ rapor/eylem (main)
+main: walker (tek thread) ──▶ Stage 1 (tek thread) ──▶
+      fd_pool_run(Stage 2 işleri) ──barrier──▶ fd_pool_run(Stage 3 işleri) ──▶ rapor ──▶ eylemler
 ```
 
-- Tek bir genel amaçlı **thread pool** (`threadpool.h`): bounded MPMC kuyruk, mutex + condvar.
-  İş birimleri küçük (dizin / dosya) olduğundan kuyruk kilidi darboğaz değildir; gerekirse batch'leme.
-- Aşamalar arası **barrier**: Stage 2, Stage 1 tamamen bitmeden başlamaz (gruplama global bilgi ister).
-  Gelecekte boyut grupları tamamlandıkça akış (pipelining) yapılabilir; v1'de basitlik tercih edildi.
-- Paylaşılan durum: yalnızca atomik sayaçlar (ilerleme, hata) ve aşama sonunda tek thread'de
-  birleştirilen thread-local sonuç dizileri.
-- İlerleme göstergesi: TTY ise stderr'e ~10 Hz güncellenen tek satır; değilse kapalı.
-- `Ctrl+C`: atomik iptal bayrağı → işçiler mevcut işi bitirip çıkar; o ana kadarki kısmi rapor yazılır,
-  **hiçbir eylem yarıda bırakılmaz** (eylem fazında sinyal, grup sınırına kadar ertelenir).
+- Platform katmanı ortak `fd_thread` / `fd_mutex` / `fd_cond` sarmalayıcıları sunar: Win32'de
+  `CreateThread` + `SRWLOCK` + `CONDITION_VARIABLE`, POSIX'te pthreads.
+- **Sabit boyutlu işçi havuzu** (`threadpool.h`): `fd_pool_run(fn, arg, count)` bir "paralel for" işidir;
+  işçiler indeksleri mutex altında artan sırada alır, görevi kilitsiz çalıştırır, son görev bitince ana
+  thread uyandırılır. Havuz aşamalar arasında yeniden kullanılır. `-j 1` iken thread açılmaz, işler
+  ana thread'de satır içi çalışır.
+- **Kilitsiz veri yolu:** her dosyanın kendi sonuç yuvası (`digest`, `err`, `bytes_read`) vardır; işçiler
+  yalnızca kendi yuvasına ve kendi işçi tamponuna (yol + 1 MiB okuma tamponu) yazar, tarama verisini
+  yalnızca okur. İstatistikler ve hatalar iş bittikten sonra ana thread'de **giriş sırasıyla**
+  toplanır; bu yüzden sıcak yolda kilit/atomik yoktur ve sonuç thread sayısından bağımsızdır.
+- Stage 3 işleri büyükten küçüğe dağıtılır (en uzun iş önce, deterministik eşitlik bozma).
+- **Determinizm:** gruplar, dosyalar, alias'lar ve hatalar sıralanır; rapor süre içermez.
+  `tests/test_parallel.c` `-j 1/2/4/8` text/JSON/CSV çıktılarını bayt bazında karşılaştırır.
+- Eylemler yalnızca ana thread'de çalışır.
+- v2 (§12): TTY ilerleme göstergesi, `Ctrl+C` ile kontrollü iptal (eylem fazında grup sınırına kadar
+  ertelenir), paralel walker.
 
 ---
 
 ## 9. Modül / Dosya Düzeni
 
-`[v1]` = mevcut, tek iş parçacıklı çekirdek; `[sonraki]` = planlanan.
+Tüm modüller mevcuttur.
 
 ```
 FastDedup/
 ├── CMakeLists.txt          # fastdedup_core (statik kütüphane) + fastdedup.exe + CTest
 ├── include/fastdedup/
-│   ├── arena.h  pathpool.h  hashtable.h  sha256.h  utf.h     [v1]
-│   ├── platform.h  walker.h  pipeline.h  report.h  cli.h     [v1]
-│   ├── version.h                                            [v1]
-│   └── threadpool.h  actions.h                              [sonraki]
+│   ├── arena.h  pathpool.h  hashtable.h  sha256.h  utf.h
+│   ├── platform.h  walker.h  pipeline.h  report.h  cli.h
+│   └── threadpool.h  actions.h  version.h
 ├── src/
 │   ├── main.c              # konsol/argv hazırlığı → fd_app_main()
 │   ├── cli.c               # argüman ayrıştırma (getopt'suz) + fd_app_main orkestrasyonu
@@ -424,7 +446,8 @@ FastDedup/
 │   ├── walker.c            # Stage 0
 │   ├── pipeline.c          # Stage 1–3
 │   ├── report.c            # text / JSON / CSV
-│   ├── threadpool.c  actions.c                              [sonraki]
+│   ├── threadpool.c        # §8 sabit boyutlu işçi havuzu
+│   ├── actions.c           # §7.3–7.5 güvenli silme / hardlink
 │   └── platform/
 │       ├── platform_common.c   # fd_err_str
 │       ├── platform_win32.c
@@ -437,7 +460,11 @@ FastDedup/
 │   ├── test_utf8.c         # WTF-8 gidiş-dönüş, eşlenmemiş surrogate'ler
 │   ├── test_platform.c     # listeleme, kimlik, hardlink, symlink, >260 karakter yollar
 │   ├── test_pipeline.c     # uçtan uca hat senaryoları (§6)
-│   └── test_cli.c          # ayrıştırma, JSON/CSV kaçışlama, fd_app_main çıkış kodları
+│   ├── test_cli.c          # ayrıştırma, JSON/CSV kaçışlama, fd_app_main çıkış kodları
+│   ├── test_threads.c      # thread/mutex/condvar sarmalayıcıları
+│   ├── test_threadpool.c   # her indeks tam bir kez, işçi id'leri, havuzun yeniden kullanımı
+│   ├── test_parallel.c     # -j 1 vs -j 2/4/8: bayt bazında aynı rapor + aynı istatistik
+│   └── test_actions.c      # --keep, tüm kopya koruması, TOCTOU, hardlink kimliği, dry-run, istemler
 └── docs/ARCHITECTURE.md
 ```
 
@@ -449,10 +476,12 @@ yönetici değil) "skipped" yazarak atlanır.
 
 ## 10. CLI
 
-v1 çekirdeğinde mevcut: `-j`, `--min-size`, `--max-size`, `--include-empty`, `--follow-symlinks`,
-`--include-cloud`, `-f`, `-o`, `--dry-run`, `-q`, `-v`, `-h`, `-V`. `-j` doğrulanır ama motor henüz tek
-iş parçacıklıdır. `--delete`, `--keep`, `--yes`, `--hardlink` tanınır ve "henüz yok" hatasıyla (çıkış
-kodu 3) reddedilir; `--exclude`, `--one-file-system`, `--paranoid` sonraki aşamalardadır.
+Mevcut: `-j`, `--min-size`, `--max-size`, `--include-empty`, `--follow-symlinks`, `--include-cloud`,
+`-f`, `-o`, `--delete`, `--hardlink`, `--keep`, `--yes`, `--dry-run`, `-q`, `-v`, `-h`, `-V`.
+`--exclude`, `--one-file-system`, `--paranoid` v2'dedir (§12).
+
+Kullanım hataları (çıkış kodu 3): `--delete` ile `--hardlink` birlikte; eylem olmadan `--keep`/`--yes`;
+`--keep` olmadan `--yes` (sessiz varsayılan korunan dosya yoktur).
 
 ```
 fastdedup [SEÇENEKLER] <yol>...
@@ -468,7 +497,7 @@ fastdedup [SEÇENEKLER] <yol>...
       --paranoid           SHA-256 eşleşmesinden sonra bayt-bayt doğrula
   -f, --format FMT         text | json | csv
   -o, --output DOSYA
-      --dry-run            Yalnızca raporla (varsayılan)
+      --dry-run            Eylemle birlikte: ne yapılacağını göster, diske dokunma
       --delete             Kalıcı silme (varsayılan: her grup için etkileşimli onay)
       --keep POLİTİKA      oldest | newest | shortest — korunacak kopyayı seç
       --yes                --keep ile birlikte: onay sormadan uygula
@@ -500,9 +529,9 @@ fastdedup [SEÇENEKLER] <yol>...
   SSD'de getiri sağlamaz, HDD'de ise seek fırtınasını büyütür. `-j` ile verilen değer 1–256 aralığında
   kabul edilir; dışındaki değerler kullanım hatasıdır.
 - HDD kullanıcıları için dokümantasyon önerisi: `-j 1` veya `-j 2`.
-- Uygulama sırası: çekirdek motor önce **tek iş parçacıklı** yazılır ve doğrulanır; thread pool
-  (§8) aynı arayüzün arkasına sonradan eklenir. Tek iş parçacıklı çıktı, çok iş parçacıklı sürüm için
-  referans (oracle) olarak kullanılır.
+- Uygulama sırası: çekirdek motor önce **tek iş parçacıklı** yazıldı ve doğrulandı; işçi havuzu (§8)
+  aynı arayüzün arkasına sonradan eklendi. `-j 1` çıktısı çok iş parçacıklı sürüm için referans
+  (oracle) olarak testlerde kullanılır.
 
 ### D-3: `--delete` — kalıcı silme, etkileşimli varsayılan, `--keep` + `--yes` toplu mod
 
@@ -528,3 +557,6 @@ fastdedup [SEÇENEKLER] <yol>...
   macOS `trashItemAtURL`.
 - **Aşamalar arası akış (pipelining):** boyut grupları tamamlandıkça Stage 2'ye beslenmesi.
 - **Önbellek:** `(dev, file_id, size, mtime) → sha256` kalıcı önbelleği ile tekrarlanan taramaların hızlanması.
+- **İlerleme göstergesi ve `Ctrl+C` ile kontrollü iptal** (eylem fazında grup sınırına kadar ertelenir).
+- **Paralel walker** (çok kök / ağ paylaşımları için dizin listeleme paralelliği).
+- **`--exclude`, `--one-file-system`, `--paranoid`** (SHA-256 sonrası bayt-bayt doğrulama).
