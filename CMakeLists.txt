@@ -71,10 +71,21 @@ set(FASTDEDUP_CORE_SOURCES
     src/hashtable.c
     src/pathpool.c
     src/sha256.c
+    src/utf.c
+    src/platform/platform_common.c
 )
+
+if(WIN32)
+    list(APPEND FASTDEDUP_CORE_SOURCES src/platform/platform_win32.c)
+else()
+    list(APPEND FASTDEDUP_CORE_SOURCES src/platform/platform_posix.c)
+endif()
 
 add_library(fastdedup_core STATIC ${FASTDEDUP_CORE_SOURCES})
 target_link_libraries(fastdedup_core PUBLIC fastdedup_options)
+if(WIN32)
+    target_link_libraries(fastdedup_core PUBLIC shell32)  # CommandLineToArgvW
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -92,4 +103,6 @@ if(FASTDEDUP_BUILD_TESTS)
     fastdedup_add_test(test_pathpool)
     fastdedup_add_test(test_hashtable)
     fastdedup_add_test(test_sha256)
+    fastdedup_add_test(test_utf8)
+    fastdedup_add_test(test_platform)
 endif()
