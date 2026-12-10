@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-asan-ubsan:
+    name: Linux ${{ matrix.cc }} · ASan + UBSan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      # Recent runner kernels use 32 bits of mmap ASLR entropy, which older
+      # sanitizer runtimes cannot map their shadow memory around.
+      - name: Reduce ASLR entropy for sanitizers
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DFASTDEDUP_SANITIZE_ADDRESS=ON -DFASTDEDUP_TEST_TIMEOUT=600
+      - name: Build (-Werror)
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel 2
+      - name: Symlink tests must run here, not be skipped
+        run: |
+          for t in test_platform test_pipeline; do
+            ./build/$t > "$t.log" 2>&1
+            cat "$t.log"
+            if grep -q "skipped: symlinks" "$t.log"; then
+              echo "::error::$t skipped its symlink tests on Linux"; exit 1
+            fi
+          done
+
+  linux-tsan:
+    name: Linux clang · ThreadSanitizer
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reduce ASLR entropy for sanitizers
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DFASTDEDUP_SANITIZE_THREAD=ON -DFASTDEDUP_TEST_TIMEOUT=900
+      - name: Build (-Werror)
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  macos:
+    name: macOS clang · Release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build (-Werror)
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  windows-mingw:
+    name: Windows MinGW-w64 GCC · Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          pacboy: gcc:p cmake:p ninja:p
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build (-Werror)
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
