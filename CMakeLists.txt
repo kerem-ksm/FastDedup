@@ -70,6 +70,7 @@ set(FASTDEDUP_CORE_SOURCES
     src/arena.c
     src/hashtable.c
     src/pathpool.c
+    src/pipeline.c
     src/sha256.c
     src/utf.c
     src/walker.c
@@ -106,4 +107,5 @@ if(FASTDEDUP_BUILD_TESTS)
     fastdedup_add_test(test_sha256)
     fastdedup_add_test(test_utf8)
     fastdedup_add_test(test_platform)
+    fastdedup_add_test(test_pipeline)
 endif()
