@@ -73,6 +73,7 @@ set(FASTDEDUP_CORE_SOURCES
     src/pathpool.c
     src/pipeline.c
     src/report.c
+    src/threadpool.c
     src/sha256.c
     src/utf.c
     src/walker.c
@@ -119,4 +120,5 @@ if(FASTDEDUP_BUILD_TESTS)
     fastdedup_add_test(test_pipeline)
     fastdedup_add_test(test_cli)
     fastdedup_add_test(test_threads)
+    fastdedup_add_test(test_threadpool)
 endif()

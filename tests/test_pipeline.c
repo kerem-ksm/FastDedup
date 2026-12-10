@@ -19,7 +19,7 @@ static fd_scan_opts default_opts(void) {
 static bool run_roots(run_t *r, const char *const *roots, size_t n, const fd_scan_opts *o) {
     if (fd_scan_init(&r->scan, o) != FD_OK) return false;
     if (fd_scan_run(&r->scan, roots, n) != FD_OK) return false;
-    return fd_pipeline_run(&r->scan, &r->res) == FD_OK;
+    return fd_pipeline_run(&r->scan, 1, &r->res) == FD_OK;
 }
 
 static bool run1(run_t *r, const char *root, const fd_scan_opts *o) {

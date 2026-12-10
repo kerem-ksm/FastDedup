@@ -5,7 +5,7 @@
  *            read whole here and are final                       (<= 8 KiB/file)
  *   Stage 3: full SHA-256 of what is left
  *
- * Single-threaded reference implementation (decision D-2). The result is
+ * Stages 2 and 3 run on a fixed worker pool (-j, decision D-2). The result is
  * fully sorted, so output is deterministic. See docs/ARCHITECTURE.md §3.
  */
 #ifndef FASTDEDUP_PIPELINE_H
@@ -57,7 +57,8 @@ typedef struct fd_result {
 /* Runs stages 1-3 on a completed scan. Read errors are appended to
  * scan->errors and the affected files are excluded. Returns FD_OK or a fatal
  * FD_E_NOMEM. fd_result_free() must be called in both cases. */
-fd_err fd_pipeline_run(fd_scan *scan, fd_result *res);
+/* threads: number of hashing workers (1 = run on the calling thread). */
+fd_err fd_pipeline_run(fd_scan *scan, unsigned threads, fd_result *res);
 void fd_result_free(fd_result *res);
 
 #endif /* FASTDEDUP_PIPELINE_H */

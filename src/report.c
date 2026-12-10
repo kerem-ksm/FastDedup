@@ -107,8 +107,7 @@ static int write_json(FILE *out, const fd_scan *scan, const fd_result *res,
     JF("duplicate_files", ps->duplicate_files);
     JF("reclaimable_bytes", ps->reclaimable_bytes);
 #undef JF
-    fprintf(out, "    \"errors\": %zu,\n    \"elapsed_seconds\": %.3f\n  },\n", scan->n_errors,
-            meta->elapsed_s);
+    fprintf(out, "    \"errors\": %zu\n  },\n", scan->n_errors);
 
     fputs("  \"groups\": [", out);
     for (size_t g = 0; g < res->n_groups; g++) {
@@ -168,8 +167,7 @@ static int write_csv(FILE *out, const fd_result *res) {
     return 0;
 }
 
-static int write_text(FILE *out, const fd_scan *scan, const fd_result *res,
-                      const fd_report_meta *meta) {
+static int write_text(FILE *out, const fd_scan *scan, const fd_result *res) {
     char a[32], b[32];
     for (size_t g = 0; g < res->n_groups; g++) {
         const fd_dup_group *grp = &res->groups[g];
@@ -211,7 +209,6 @@ static int write_text(FILE *out, const fd_scan *scan, const fd_result *res,
     fprintf(out, "  Duplicates     : %" PRIu64 " groups, %" PRIu64 " redundant files, %s reclaimable\n",
             ps->groups, ps->duplicate_files, b);
     fprintf(out, "  Errors         : %zu\n", scan->n_errors);
-    fprintf(out, "  Time           : %.2f s\n", meta->elapsed_s);
 
     if (scan->n_errors) {
         fputs("\nErrors\n", out);
@@ -230,7 +227,7 @@ int fd_report_write(FILE *out, fd_format fmt, const fd_scan *scan, const fd_resu
     switch (fmt) {
     case FD_FMT_JSON: write_json(out, scan, res, meta); break;
     case FD_FMT_CSV: write_csv(out, res); break;
-    default: write_text(out, scan, res, meta); break;
+    default: write_text(out, scan, res); break;
     }
     if (fflush(out) != 0 || ferror(out)) return -1;
     return 0;

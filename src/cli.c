@@ -18,7 +18,6 @@ void fd_cli_usage(FILE *out) {
         "\n"
         "Options:\n"
         "  -j, --threads N        worker threads, 1-256 (default: min(CPU cores, 8))\n"
-        "                         note: this build's engine is single-threaded\n"
         "  -f, --format FMT       report format: text (default), json, csv\n"
         "  -o, --output FILE      write the report to FILE instead of stdout\n"
         "      --min-size SIZE    ignore files smaller than SIZE (default 1)\n"
@@ -289,8 +288,7 @@ int fd_app_main(int argc, char **argv) {
         }
     }
     if (cli.verbose)
-        fprintf(stderr, "fastdedup: %zu root(s), -j %u (engine is single-threaded in this build)\n",
-                cli.nroots, cli.threads);
+        fprintf(stderr, "fastdedup: %zu root(s), %u hashing thread(s)\n", cli.nroots, cli.threads);
 
     fd_scan_opts so;
     memset(&so, 0, sizeof so);
@@ -307,12 +305,15 @@ int fd_app_main(int argc, char **argv) {
     memset(&res, 0, sizeof res);
     fd_err e = fd_scan_init(&scan, &so);
     if (e == FD_OK) e = fd_scan_run(&scan, cli.roots, cli.nroots);
-    if (e == FD_OK) e = fd_pipeline_run(&scan, &res);
+    if (e == FD_OK) e = fd_pipeline_run(&scan, cli.threads, &res);
 
     if (e != FD_OK) {
         fprintf(stderr, "fastdedup: fatal: %s\n", fd_err_str(e));
     } else {
-        fd_report_meta meta = {cli.roots, cli.nroots, now_seconds() - t0};
+        fd_report_meta meta = {cli.roots, cli.nroots};
+        if (!cli.quiet)
+            fprintf(stderr, "fastdedup: finished in %.2f s (%u thread(s))\n", now_seconds() - t0,
+                    cli.threads);
         if (fd_report_write(out, cli.format, &scan, &res, &meta) != 0) {
             fprintf(stderr, "fastdedup: error writing the report\n");
         } else if (scan.n_errors) {

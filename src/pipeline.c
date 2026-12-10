@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "fastdedup/hashtable.h"
+#include "fastdedup/threadpool.h"
 
 /* A hashed candidate. `next` links members of the same digest group. */
 typedef struct {
@@ -12,15 +13,34 @@ typedef struct {
     uint8_t digest[FD_SHA256_DIGEST_LEN];
 } cand;
 
+/* Per-worker scratch state: no sharing, no locking. */
 typedef struct {
-    fd_scan *scan;
-    fd_result *res;
     char *path;
     size_t path_cap;
     uint8_t *buf; /* FD_FULL_READ_BUF bytes, also used for partial reads */
-    /* growable group array */
+} worker_buf;
+
+typedef struct {
+    fd_scan *scan;
+    fd_result *res;
+    char *path; /* main-thread path buffer (errors, results) */
+    size_t path_cap;
+    fd_pool *pool;
+    worker_buf *wb; /* one per pool worker */
     size_t groups_cap;
 } pipe_ctx;
+
+/* Result slot of one hashing task. Each task writes only its own slot; the
+ * main thread aggregates slots in input order after the pool has finished,
+ * so statistics and error records need no locks and are deterministic. */
+typedef struct {
+    uint8_t digest[FD_SHA256_DIGEST_LEN];
+    uint64_t bytes_read;
+    fd_err err;
+} hash_slot;
+
+typedef fd_err (*hash_fn)(uint8_t *buf, const char *path, uint64_t size, uint8_t *out,
+                          uint64_t *bytes_read);
 
 /* ------------------------------------------------------------------------- */
 /* Helpers                                                                   */
@@ -89,7 +109,8 @@ static fd_err check_no_growth(fd_file *f, uint64_t size, uint64_t *bytes_read) {
 /* ------------------------------------------------------------------------- */
 
 /* Stage 2 digest. For size <= 8 KiB this is the full-content SHA-256. */
-static fd_err hash_partial(pipe_ctx *c, const char *path, uint64_t size, uint8_t *out) {
+static fd_err hash_partial(uint8_t *buf, const char *path, uint64_t size, uint8_t *out,
+                           uint64_t *br) {
     if (size == 0) { /* no I/O at all for empty files */
         fd_sha256(NULL, 0, out);
         return FD_OK;
@@ -97,35 +118,34 @@ static fd_err hash_partial(pipe_ctx *c, const char *path, uint64_t size, uint8_t
     fd_file *f;
     fd_err e = fd_file_open_read(path, &f);
     if (e != FD_OK) return e;
-    uint64_t *br = &c->res->st.bytes_read;
     size_t got = 0;
     if (size <= FD_SMALL_FILE_MAX) {
-        e = fd_file_pread(f, c->buf, (size_t)size, 0, &got);
+        e = fd_file_pread(f, buf, (size_t)size, 0, &got);
         *br += got;
         if (e == FD_OK && got != size) e = FD_E_CHANGED;
         if (e == FD_OK) e = check_no_growth(f, size, br);
-        if (e == FD_OK) fd_sha256(c->buf, (size_t)size, out);
+        if (e == FD_OK) fd_sha256(buf, (size_t)size, out);
     } else {
-        e = fd_file_pread(f, c->buf, FD_PARTIAL_BLOCK, 0, &got);
+        e = fd_file_pread(f, buf, FD_PARTIAL_BLOCK, 0, &got);
         *br += got;
         if (e == FD_OK && got != FD_PARTIAL_BLOCK) e = FD_E_CHANGED;
         if (e == FD_OK) {
-            e = fd_file_pread(f, c->buf + FD_PARTIAL_BLOCK, FD_PARTIAL_BLOCK,
+            e = fd_file_pread(f, buf + FD_PARTIAL_BLOCK, FD_PARTIAL_BLOCK,
                               size - FD_PARTIAL_BLOCK, &got);
             *br += got;
             if (e == FD_OK && got != FD_PARTIAL_BLOCK) e = FD_E_CHANGED;
         }
-        if (e == FD_OK) fd_sha256(c->buf, 2 * FD_PARTIAL_BLOCK, out);
+        if (e == FD_OK) fd_sha256(buf, 2 * FD_PARTIAL_BLOCK, out);
     }
     fd_file_close(f);
     return e;
 }
 
-static fd_err hash_full(pipe_ctx *c, const char *path, uint64_t size, uint8_t *out) {
+static fd_err hash_full(uint8_t *buf, const char *path, uint64_t size, uint8_t *out,
+                        uint64_t *br) {
     fd_file *f;
     fd_err e = fd_file_open_read(path, &f);
     if (e != FD_OK) return e;
-    uint64_t *br = &c->res->st.bytes_read;
     fd_sha256_ctx sha;
     fd_sha256_init(&sha);
     uint64_t off = 0;
@@ -133,10 +153,10 @@ static fd_err hash_full(pipe_ctx *c, const char *path, uint64_t size, uint8_t *o
         uint64_t left = size - off;
         size_t want = left < FD_FULL_READ_BUF ? (size_t)left : FD_FULL_READ_BUF;
         size_t got;
-        e = fd_file_pread(f, c->buf, want, off, &got);
+        e = fd_file_pread(f, buf, want, off, &got);
         *br += got;
         if (e == FD_OK && got != want) e = FD_E_CHANGED; /* shrank */
-        if (e == FD_OK) fd_sha256_update(&sha, c->buf, got);
+        if (e == FD_OK) fd_sha256_update(&sha, buf, got);
         off += got;
     }
     if (e == FD_OK) e = check_no_growth(f, size, br);
@@ -259,27 +279,69 @@ static bool always_final(uint64_t size) {
     return true;
 }
 
-/* Hash every listed entry with fn; failures are recorded and dropped. */
-static fd_err hash_all(pipe_ctx *c, const uint32_t *list, uint32_t n,
-                       fd_err (*fn)(pipe_ctx *, const char *, uint64_t, uint8_t *),
-                       const char *op, cand *out, uint32_t *n_out) {
-    *n_out = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t ei = list[i];
-        const char *p = entry_path(c, ei);
-        if (!p) return FD_E_NOMEM;
-        cand *cd = &out[*n_out];
-        fd_err e = fn(c, p, c->scan->entries[ei].size, cd->digest);
-        if (e == FD_E_NOMEM) return e;
-        if (e != FD_OK) {
-            if (mark_error(c, ei, op, e) != FD_OK) return FD_E_NOMEM;
-            continue;
-        }
-        cd->entry = ei;
-        cd->next = FD_NONE;
-        (*n_out)++;
+static int reserve_path(char **p, size_t *cap, size_t need) {
+    if (need <= *cap) return 0;
+    size_t n = *cap ? *cap : 512;
+    while (n < need) n *= 2;
+    char *q = (char *)realloc(*p, n);
+    if (!q) return -1;
+    *p = q;
+    *cap = n;
+    return 0;
+}
+
+typedef struct {
+    const fd_scan *scan;
+    const uint32_t *list;
+    hash_slot *slots;
+    worker_buf *wb;
+    hash_fn fn;
+} hash_job;
+
+/* Runs on a pool worker. Reads only immutable scan data (entries, path
+ * pool); writes only slots[i] and its own worker buffer. */
+static void hash_task(void *arg, size_t i, unsigned worker) {
+    hash_job *j = (hash_job *)arg;
+    worker_buf *b = &j->wb[worker];
+    hash_slot *slot = &j->slots[i];
+    uint32_t ei = j->list[i];
+    slot->bytes_read = 0;
+    size_t len = fd_scan_entry_path(j->scan, ei, NULL, 0);
+    if (reserve_path(&b->path, &b->path_cap, len + 1) != 0) {
+        slot->err = FD_E_NOMEM;
+        return;
     }
-    return FD_OK;
+    fd_scan_entry_path(j->scan, ei, b->path, b->path_cap);
+    slot->err = j->fn(b->buf, b->path, j->scan->entries[ei].size, slot->digest, &slot->bytes_read);
+}
+
+/* Hash every listed entry on the pool; failures are recorded (in list
+ * order) and dropped. Survivors are appended to out in list order. */
+static fd_err hash_all(pipe_ctx *c, const uint32_t *list, uint32_t n, hash_fn fn, const char *op,
+                       cand *out, uint32_t *n_out) {
+    *n_out = 0;
+    if (n == 0) return FD_OK;
+    hash_slot *slots = (hash_slot *)malloc((size_t)n * sizeof *slots);
+    if (!slots) return FD_E_NOMEM;
+    hash_job job = {c->scan, list, slots, c->wb, fn};
+    fd_pool_run(c->pool, hash_task, &job, n);
+
+    fd_err e = FD_OK;
+    for (uint32_t i = 0; i < n && e == FD_OK; i++) {
+        c->res->st.bytes_read += slots[i].bytes_read;
+        if (slots[i].err == FD_E_NOMEM) {
+            e = FD_E_NOMEM;
+        } else if (slots[i].err != FD_OK) {
+            if (mark_error(c, list[i], op, slots[i].err) != FD_OK) e = FD_E_NOMEM;
+        } else {
+            cand *cd = &out[(*n_out)++];
+            cd->entry = list[i];
+            cd->next = FD_NONE;
+            memcpy(cd->digest, slots[i].digest, FD_SHA256_DIGEST_LEN);
+        }
+    }
+    free(slots);
+    return e;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -376,7 +438,54 @@ out:
 /* Driver                                                                    */
 /* ------------------------------------------------------------------------- */
 
-fd_err fd_pipeline_run(fd_scan *scan, fd_result *res) {
+/* Stage 3 order: largest first (longest-job-first keeps the tail short).
+ * Ties by entry index, so the order is fully deterministic. */
+typedef struct {
+    uint64_t size;
+    uint32_t entry;
+} size_key;
+
+static int cmp_size_key(const void *a, const void *b) {
+    const size_key *x = (const size_key *)a, *y = (const size_key *)b;
+    if (x->size != y->size) return x->size > y->size ? -1 : 1;
+    return x->entry < y->entry ? -1 : x->entry > y->entry;
+}
+
+static fd_err sort_largest_first(const fd_entry *entries, uint32_t *list, uint32_t n) {
+    if (n < 2) return FD_OK;
+    size_key *k = (size_key *)malloc((size_t)n * sizeof *k);
+    if (!k) return FD_E_NOMEM;
+    for (uint32_t i = 0; i < n; i++) {
+        k[i].size = entries[list[i]].size;
+        k[i].entry = list[i];
+    }
+    qsort(k, n, sizeof *k, cmp_size_key);
+    for (uint32_t i = 0; i < n; i++) list[i] = k[i].entry;
+    free(k);
+    return FD_OK;
+}
+
+static int cmp_error(const void *a, const void *b) {
+    const fd_error_rec *x = (const fd_error_rec *)a, *y = (const fd_error_rec *)b;
+    int r = strcmp(x->path, y->path);
+    if (r) return r;
+    r = strcmp(x->op, y->op);
+    if (r) return r;
+    return (int)x->err - (int)y->err;
+}
+
+static void free_workers(pipe_ctx *c) {
+    if (!c->wb) return;
+    unsigned n = c->pool ? fd_pool_size(c->pool) : 0;
+    for (unsigned i = 0; i < n; i++) {
+        free(c->wb[i].path);
+        free(c->wb[i].buf);
+    }
+    free(c->wb);
+    c->wb = NULL;
+}
+
+fd_err fd_pipeline_run(fd_scan *scan, unsigned threads, fd_result *res) {
     memset(res, 0, sizeof *res);
     fd_arena_init(&res->arena, 0);
     pipe_ctx c;
@@ -387,8 +496,15 @@ fd_err fd_pipeline_run(fd_scan *scan, fd_result *res) {
     uint32_t n = scan->n_entries;
     uint32_t *list = (uint32_t *)malloc(((size_t)n + 1) * sizeof *list);
     cand *cands = (cand *)malloc(((size_t)n + 1) * sizeof *cands);
-    c.buf = (uint8_t *)malloc(FD_FULL_READ_BUF);
-    fd_err e = (list && cands && c.buf) ? FD_OK : FD_E_NOMEM;
+    fd_err e = (list && cands) ? FD_OK : FD_E_NOMEM;
+    if (e == FD_OK) e = fd_pool_create(&c.pool, threads ? threads : 1);
+    if (e == FD_OK) {
+        unsigned nw = fd_pool_size(c.pool);
+        c.wb = (worker_buf *)calloc(nw, sizeof *c.wb);
+        if (!c.wb) e = FD_E_NOMEM;
+        for (unsigned i = 0; e == FD_OK && i < nw; i++)
+            if (!(c.wb[i].buf = (uint8_t *)malloc(FD_FULL_READ_BUF))) e = FD_E_NOMEM;
+    }
 
     /* Stage 1 */
     uint32_t n_list = 0;
@@ -405,16 +521,23 @@ fd_err fd_pipeline_run(fd_scan *scan, fd_result *res) {
     /* Stage 3: full hash of large files whose partial digests matched. */
     if (e == FD_OK) {
         res->st.stage3_candidates = n_next;
+        e = sort_largest_first(scan->entries, list, n_next);
+    }
+    if (e == FD_OK) {
         e = hash_all(&c, list, n_next, hash_full, "read", cands, &n_cands);
     }
     if (e == FD_OK) e = group_cands(&c, cands, n_cands, always_final, NULL, NULL);
 
     if (e == FD_OK && res->n_groups > 1)
         qsort(res->groups, res->n_groups, sizeof *res->groups, cmp_group);
+    /* Errors arrive in traversal/hashing order; sort for stable reports. */
+    if (e == FD_OK && scan->n_errors > 1)
+        qsort(scan->errors, scan->n_errors, sizeof *scan->errors, cmp_error);
 
+    free_workers(&c);
+    fd_pool_destroy(c.pool);
     free(list);
     free(cands);
-    free(c.buf);
     free(c.path);
     return e;
 }
