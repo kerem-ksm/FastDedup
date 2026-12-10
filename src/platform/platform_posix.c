@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -263,3 +264,99 @@ fd_err fd_utf8_argv(int argc, char **argv, int *out_argc, char ***out_argv) {
     *out_argv = argv;
     return FD_OK;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Threads                                                                   */
+/* ------------------------------------------------------------------------- */
+
+struct fd_thread {
+    pthread_t tid;
+    fd_thread_fn fn;
+    void *arg;
+};
+
+struct fd_mutex {
+    pthread_mutex_t m;
+};
+
+struct fd_cond {
+    pthread_cond_t c;
+};
+
+static void *thread_trampoline(void *p) {
+    fd_thread *t = (fd_thread *)p;
+    t->fn(t->arg);
+    return NULL;
+}
+
+fd_err fd_thread_create(fd_thread **out, fd_thread_fn fn, void *arg) {
+    *out = NULL;
+    fd_thread *t = (fd_thread *)malloc(sizeof *t);
+    if (!t) return FD_E_NOMEM;
+    t->fn = fn;
+    t->arg = arg;
+    int r = pthread_create(&t->tid, NULL, thread_trampoline, t);
+    if (r != 0) {
+        free(t);
+        return r == EAGAIN ? FD_E_NOMEM : map_errno(r);
+    }
+    *out = t;
+    return FD_OK;
+}
+
+void fd_thread_join(fd_thread *t) {
+    if (!t) return;
+    if (pthread_join(t->tid, NULL) != 0) abort();
+    free(t);
+}
+
+fd_err fd_mutex_create(fd_mutex **out) {
+    fd_mutex *m = (fd_mutex *)malloc(sizeof *m);
+    if (!m) return FD_E_NOMEM;
+    int r = pthread_mutex_init(&m->m, NULL);
+    if (r != 0) {
+        free(m);
+        return map_errno(r);
+    }
+    *out = m;
+    return FD_OK;
+}
+
+void fd_mutex_destroy(fd_mutex *m) {
+    if (!m) return;
+    pthread_mutex_destroy(&m->m);
+    free(m);
+}
+
+void fd_mutex_lock(fd_mutex *m) {
+    if (pthread_mutex_lock(&m->m) != 0) abort();
+}
+
+void fd_mutex_unlock(fd_mutex *m) {
+    if (pthread_mutex_unlock(&m->m) != 0) abort();
+}
+
+fd_err fd_cond_create(fd_cond **out) {
+    fd_cond *c = (fd_cond *)malloc(sizeof *c);
+    if (!c) return FD_E_NOMEM;
+    int r = pthread_cond_init(&c->c, NULL);
+    if (r != 0) {
+        free(c);
+        return map_errno(r);
+    }
+    *out = c;
+    return FD_OK;
+}
+
+void fd_cond_destroy(fd_cond *c) {
+    if (!c) return;
+    pthread_cond_destroy(&c->c);
+    free(c);
+}
+
+void fd_cond_wait(fd_cond *c, fd_mutex *m) {
+    if (pthread_cond_wait(&c->c, &m->m) != 0) abort();
+}
+
+void fd_cond_signal(fd_cond *c) { pthread_cond_signal(&c->c); }
+void fd_cond_broadcast(fd_cond *c) { pthread_cond_broadcast(&c->c); }

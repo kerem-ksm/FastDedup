@@ -126,4 +126,26 @@ void fd_console_init(void);
  * The result lives for the whole process. */
 fd_err fd_utf8_argv(int argc, char **argv, int *out_argc, char ***out_argv);
 
+/* --- Threads (Win32: CreateThread / SRWLOCK / CONDITION_VARIABLE; POSIX: pthreads) ---
+ * Opaque, heap-allocated handles. Lock/unlock/wait/signal cannot fail once
+ * the object exists (failures there are programming errors and abort). */
+typedef struct fd_thread fd_thread;
+typedef struct fd_mutex fd_mutex;
+typedef struct fd_cond fd_cond;
+typedef void (*fd_thread_fn)(void *arg);
+
+fd_err fd_thread_create(fd_thread **out, fd_thread_fn fn, void *arg);
+void fd_thread_join(fd_thread *t); /* waits and frees */
+
+fd_err fd_mutex_create(fd_mutex **out);
+void fd_mutex_destroy(fd_mutex *m);
+void fd_mutex_lock(fd_mutex *m);
+void fd_mutex_unlock(fd_mutex *m);
+
+fd_err fd_cond_create(fd_cond **out);
+void fd_cond_destroy(fd_cond *c);
+void fd_cond_wait(fd_cond *c, fd_mutex *m); /* may wake spuriously: wait in a loop */
+void fd_cond_signal(fd_cond *c);
+void fd_cond_broadcast(fd_cond *c);
+
 #endif /* FASTDEDUP_PLATFORM_H */

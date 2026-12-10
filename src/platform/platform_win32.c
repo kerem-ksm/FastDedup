@@ -521,3 +521,79 @@ fd_err fd_utf8_argv(int argc, char **argv, int *out_argc, char ***out_argv) {
     *out_argv = v;
     return FD_OK;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Threads                                                                   */
+/* ------------------------------------------------------------------------- */
+
+struct fd_thread {
+    HANDLE h;
+    fd_thread_fn fn;
+    void *arg;
+};
+
+struct fd_mutex {
+    SRWLOCK lock;
+};
+
+struct fd_cond {
+    CONDITION_VARIABLE cv;
+};
+
+static DWORD WINAPI thread_trampoline(LPVOID p) {
+    fd_thread *t = (fd_thread *)p;
+    t->fn(t->arg);
+    return 0;
+}
+
+fd_err fd_thread_create(fd_thread **out, fd_thread_fn fn, void *arg) {
+    *out = NULL;
+    fd_thread *t = (fd_thread *)malloc(sizeof *t);
+    if (!t) return FD_E_NOMEM;
+    t->fn = fn;
+    t->arg = arg;
+    t->h = CreateThread(NULL, 0, thread_trampoline, t, 0, NULL);
+    if (!t->h) {
+        fd_err e = last_err();
+        free(t);
+        return e;
+    }
+    *out = t;
+    return FD_OK;
+}
+
+void fd_thread_join(fd_thread *t) {
+    if (!t) return;
+    if (WaitForSingleObject(t->h, INFINITE) != WAIT_OBJECT_0) abort();
+    CloseHandle(t->h);
+    free(t);
+}
+
+fd_err fd_mutex_create(fd_mutex **out) {
+    fd_mutex *m = (fd_mutex *)malloc(sizeof *m);
+    if (!m) return FD_E_NOMEM;
+    InitializeSRWLock(&m->lock);
+    *out = m;
+    return FD_OK;
+}
+
+void fd_mutex_destroy(fd_mutex *m) { free(m); } /* SRW locks need no cleanup */
+void fd_mutex_lock(fd_mutex *m) { AcquireSRWLockExclusive(&m->lock); }
+void fd_mutex_unlock(fd_mutex *m) { ReleaseSRWLockExclusive(&m->lock); }
+
+fd_err fd_cond_create(fd_cond **out) {
+    fd_cond *c = (fd_cond *)malloc(sizeof *c);
+    if (!c) return FD_E_NOMEM;
+    InitializeConditionVariable(&c->cv);
+    *out = c;
+    return FD_OK;
+}
+
+void fd_cond_destroy(fd_cond *c) { free(c); }
+
+void fd_cond_wait(fd_cond *c, fd_mutex *m) {
+    if (!SleepConditionVariableSRW(&c->cv, &m->lock, INFINITE, 0)) abort();
+}
+
+void fd_cond_signal(fd_cond *c) { WakeConditionVariable(&c->cv); }
+void fd_cond_broadcast(fd_cond *c) { WakeAllConditionVariable(&c->cv); }
