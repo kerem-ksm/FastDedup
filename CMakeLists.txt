@@ -21,7 +21,7 @@ endif()
 # Options
 # ---------------------------------------------------------------------------
 option(FASTDEDUP_BUILD_TESTS "Build unit tests"                ON)
-option(FASTDEDUP_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
+option(FASTDEDUP_WARNINGS_AS_ERRORS "Treat warnings as errors" ON)
 option(FASTDEDUP_SANITIZE "Enable ASan/UBSan (GCC/Clang only)" OFF)
 
 # ---------------------------------------------------------------------------
@@ -41,7 +41,8 @@ else()
         -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
     target_compile_definitions(fastdedup_options INTERFACE _FILE_OFFSET_BITS=64)
     if(WIN32)  # MinGW
-        target_compile_definitions(fastdedup_options INTERFACE UNICODE _UNICODE)
+        target_compile_definitions(fastdedup_options INTERFACE
+            UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
     else()
         target_compile_definitions(fastdedup_options INTERFACE _POSIX_C_SOURCE=200809L)
     endif()
@@ -63,39 +64,30 @@ if(NOT WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
-# Sources (skeleton: targets are created once source files exist)
-# See docs/ARCHITECTURE.md §9 for the planned module layout.
+# Core library (everything except main.c, so tests can link against it)
 # ---------------------------------------------------------------------------
-file(GLOB FASTDEDUP_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c)
-list(REMOVE_ITEM FASTDEDUP_CORE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/main.c)
+set(FASTDEDUP_CORE_SOURCES
+    src/arena.c
+    src/hashtable.c
+    src/pathpool.c
+)
 
-if(WIN32)
-    set(FASTDEDUP_PLATFORM_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/platform_win32.c)
-else()
-    set(FASTDEDUP_PLATFORM_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/platform_posix.c)
-endif()
+add_library(fastdedup_core STATIC ${FASTDEDUP_CORE_SOURCES})
+target_link_libraries(fastdedup_core PUBLIC fastdedup_options)
 
-if(FASTDEDUP_CORE_SOURCES AND EXISTS ${FASTDEDUP_PLATFORM_SOURCES})
-    # Core library: everything except main.c, so tests can link against it.
-    add_library(fastdedup_core STATIC ${FASTDEDUP_CORE_SOURCES} ${FASTDEDUP_PLATFORM_SOURCES})
-    target_link_libraries(fastdedup_core PUBLIC fastdedup_options)
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+if(FASTDEDUP_BUILD_TESTS)
+    enable_testing()
+    function(fastdedup_add_test name)
+        add_executable(${name} tests/${name}.c)
+        target_link_libraries(${name} PRIVATE fastdedup_core)
+        add_test(NAME ${name} COMMAND ${name})
+        set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+    endfunction()
 
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.c)
-        add_executable(fastdedup src/main.c)
-        target_link_libraries(fastdedup PRIVATE fastdedup_core)
-        install(TARGETS fastdedup RUNTIME DESTINATION bin)
-    endif()
-
-    if(FASTDEDUP_BUILD_TESTS)
-        enable_testing()
-        file(GLOB FASTDEDUP_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.c)
-        foreach(test_src IN LISTS FASTDEDUP_TEST_SOURCES)
-            get_filename_component(test_name ${test_src} NAME_WE)
-            add_executable(${test_name} ${test_src})
-            target_link_libraries(${test_name} PRIVATE fastdedup_core)
-            add_test(NAME ${test_name} COMMAND ${test_name})
-        endforeach()
-    endif()
-else()
-    message(STATUS "FastDedup: no sources yet (skeleton only) - nothing to build.")
+    fastdedup_add_test(test_arena)
+    fastdedup_add_test(test_pathpool)
+    fastdedup_add_test(test_hashtable)
 endif()
