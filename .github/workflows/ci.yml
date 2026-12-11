@@ -71,18 +71,6 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
-  macos:
-    name: macOS clang · Release
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - name: Build (-Werror)
-        run: cmake --build build --parallel
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
   windows-mingw:
     name: Windows MinGW-w64 GCC · Release
     runs-on: windows-latest

@@ -1,0 +1,24 @@
+name: macOS (manual)
+
+# Kept out of the push/PR matrix in ci.yml: macOS runners have not been
+# assigned to this repository so far (jobs were cancelled after 15 minutes
+# without starting). Run it by hand from the Actions tab.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS clang · Release
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build (-Werror)
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

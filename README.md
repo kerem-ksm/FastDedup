@@ -9,7 +9,9 @@ while reading as little of the disk as possible. It can then safely reclaim the 
 deleting the duplicates or replacing them with hardlinks.
 
 It has zero dependencies: the SHA-256 implementation is its own and is verified against NIST
-test vectors. The same code runs on Windows (Win32 API), Linux and macOS (POSIX).
+test vectors. The same code runs on Windows (Win32 API) and on POSIX systems. Linux and Windows
+are tested in CI; macOS support is written but not yet CI-verified (see
+[Platform status](#platform-status)).
 
 ## Overview & Problem Statement
 
@@ -81,8 +83,8 @@ layer, file-system edge cases and the decision log.
   survive a round trip. Thread, mutex and condition-variable wrappers use `CreateThread`,
   `SRWLOCK` and `CONDITION_VARIABLE` on Windows, and pthreads elsewhere.
 - **Verified continuously.** All builds use `-Wall -Wextra -Wpedantic -Wshadow -Wconversion
-  -Werror`. There are 12 CTest suites. CI runs them under ASan + UBSan (GCC and Clang) and
-  ThreadSanitizer on Linux, plus Release builds on macOS and Windows.
+  -Werror`. There are 12 CTest suites. On every push and PR, CI runs them under ASan + UBSan
+  (GCC and Clang) and ThreadSanitizer on Linux, plus a Release build on Windows (MinGW-w64).
 
 ## Benchmarks
 
@@ -141,7 +143,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-**Linux / macOS:**
+**Linux / macOS** (macOS: see [Platform status](#platform-status)):
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -194,6 +196,21 @@ fastdedup --hardlink --keep oldest --yes D:\Archive
 | `1` | Duplicates found |
 | `2` | Some paths were unreadable, or an action was skipped or failed |
 | `3` | Usage or fatal error |
+
+### Platform status
+
+| Platform | Compiler | CI on every push / PR |
+|---|---|---|
+| Linux (Ubuntu) | GCC, Clang | ✅ ASan + UBSan (both), TSan (Clang) |
+| Windows | MinGW-w64 GCC | ✅ Release |
+| macOS | Apple Clang | ⚠️ Not in the default matrix |
+
+The POSIX code path is the same one that passes on Linux, and the Darwin specifics
+(`st_mtimespec`, `_DARWIN_C_SOURCE`) are handled. However, GitHub never assigned a macOS runner
+to this repository; the jobs were cancelled before they started. The macOS job therefore lives
+in a separate, manually triggered workflow
+([`.github/workflows/macos.yml`](.github/workflows/macos.yml)). It will return to the default
+matrix once it passes there.
 
 ## Limitations & v2 Roadmap
 
